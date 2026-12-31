@@ -1232,6 +1232,7 @@ pub(super) fn report_blocked(error: CommandError, cx: &mut CommandContext<'_>) {
 impl DocumentObserver for ProjectWorkspace {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
         self.update_coverage(cx);
+        self.mark_tests(cx);
         self.follow(cx);
         self.mark_problems(cx.shell);
         self.follow_problems(cx.shell);

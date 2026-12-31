@@ -727,8 +727,9 @@ fn measure_projects(workspace: &Path, metrics: &mut BTreeMap<String, Samples>) -
             &ProcessSpec::new("seq", workspace).args(["1", &lines.to_string()]),
             move |event| match event {
                 TaskEvent::Output(batch) => {
+                    let mut reader = CargoProvider.output_reader(here.files(), &project);
                     for line in &batch.lines {
-                        kept += CargoProvider.interpret(here.files(), &project, line).len();
+                        kept += reader.read(line).len();
                     }
                 }
                 TaskEvent::Finished { outcome, .. } => {

@@ -24,7 +24,7 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, COMMAND_OPEN, CoveringNews, CoveringTest, FindCoveringTests,
-    Interpretation, Language, Location, Project, ProjectProvider, ProjectRegistry, ProjectsModule,
+    Language, Location, OutputReader, Project, ProjectProvider, ProjectRegistry, ProjectsModule,
     Request, Scope, Target, TargetKind, Unit, VIEW_OUTPUT,
     model::{PackageDependency, WorkspaceDetails},
     share_language, share_provider,
@@ -153,8 +153,8 @@ impl ProjectProvider for Made {
     ) -> Result<Vec<String>, String> {
         Ok(tests.to_vec())
     }
-    fn interpret(&self, _: &Files, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
-        Vec::new()
+    fn output_reader<'a>(&'a self, _: &'a Files, _: &'a Project) -> Box<dyn OutputReader + 'a> {
+        Box::new(|_: &OutputLine| Vec::new())
     }
 
     /// Says after the first test that it goes on only once `hold` is gone. Nothing

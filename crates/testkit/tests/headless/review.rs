@@ -11,8 +11,8 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, BuildConfiguration, CoverageCounts, CoverageFile, CoverageRead,
-    CoverageReport, Interpretation, Language, Project, ProjectProvider, ProjectRegistry, Request,
-    Scope, TestEvent, TestOutcome, Unit,
+    CoverageReport, Interpretation, Language, OutputReader, Project, ProjectProvider,
+    ProjectRegistry, Request, Scope, TestEvent, TestOutcome, Unit,
     model::{PackageDependency, WorkspaceDetails},
     share_language, share_provider,
 };
@@ -294,17 +294,19 @@ impl ProjectProvider for Tests {
         }))
     }
 
-    fn interpret(&self, _: &Files, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        let outcome = match line.text.as_str() {
-            "passed" => TestOutcome::Passed,
-            "failed" => TestOutcome::Failed,
-            _ => return Vec::new(),
-        };
-        vec![Interpretation::Test(TestEvent::Finished {
-            name: "runs_a_tested_line".into(),
-            outcome,
-            location: None,
-        })]
+    fn output_reader<'a>(&'a self, _: &'a Files, _: &'a Project) -> Box<dyn OutputReader + 'a> {
+        Box::new(|line: &OutputLine| {
+            let outcome = match line.text.as_str() {
+                "passed" => TestOutcome::Passed,
+                "failed" => TestOutcome::Failed,
+                _ => return Vec::new(),
+            };
+            vec![Interpretation::Test(TestEvent::Finished {
+                name: "runs_a_tested_line".into(),
+                outcome,
+                location: None,
+            })]
+        })
     }
 }
 

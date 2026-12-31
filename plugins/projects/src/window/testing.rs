@@ -10,7 +10,7 @@ use retrowork_platform::{Followed, RowAction, RunState};
 
 use super::*;
 use crate::{
-    Interpretation, Location, Project, Scope, SourceRunnable,
+    Location, Project, ProjectProvider, Scope, SourceRunnable,
     languages::FindTest,
     model::{TestCounts, TestEvent, TestOutcome},
     module_tests::MAX_TESTS,
@@ -38,8 +38,6 @@ struct TestCase {
     /// The first line that the test printed about its failure.
     reason: Option<String>,
     output: TextLog,
-    /// Whether its captured-output block has been opened.
-    block: bool,
 }
 
 impl TestCase {
@@ -53,13 +51,6 @@ impl TestCase {
             TestState::Done(TestOutcome::Ignored) => RunState::Ignored,
         }
     }
-
-    /// The name without what contains the test, and that: its module, or the
-    /// file of a documentation test.
-    fn name_parts(&self) -> (&str, &str) {
-        let parts = (self.name.split_once(" - ")).or_else(|| self.name.rsplit_once("::"));
-        parts.map_or((&self.name, ""), |(above, name)| (name, above))
-    }
 }
 
 #[derive(Debug)]
@@ -69,20 +60,15 @@ struct Suite {
     detail: String,
     /// Runs only this suite, when the provider named one.
     scope: Option<Scope>,
-    /// The target named by build output when the suite header is ambiguous.
-    debug_scope: Option<Scope>,
     planned: Option<usize>,
     reported: Option<TestCounts>,
-    /// Whether a run of its harness has announced tests and not told its end.
+    /// Whether a run of it has announced tests and not told its end.
     awaits_end: bool,
-    /// Whether an earlier run of its harness never did.
+    /// Whether an earlier run of it never did.
     lacks_end: bool,
     tests: Vec<TestCase>,
     /// Position of each test in `tests`, by name.
     index: HashMap<String, usize>,
-    /// Whether the harness has started listing captured output, after its
-    /// `failures:` or `successes:` heading.
-    sections: bool,
     /// How long it took, when the tool told.
     time: Option<Duration>,
     /// The tests in the order of their rows, until one has another state.
@@ -94,7 +80,6 @@ impl Suite {
         Self {
             name,
             detail,
-            debug_scope: scope.clone(),
             scope,
             planned: None,
             reported: None,
@@ -102,7 +87,6 @@ impl Suite {
             lacks_end: false,
             tests: Vec::new(),
             index: HashMap::new(),
-            sections: false,
             time: None,
             rows: OnceCell::new(),
         }
@@ -125,14 +109,6 @@ impl Suite {
             .reduce(|sum, time| sum + time);
     }
 
-    /// Whether the harness may start the captured output of `name` now: an
-    /// existing row of this suite with a result whose block has not opened.
-    fn opens(&self, name: &str) -> Option<usize> {
-        let position = *self.index.get(name)?;
-        let case = &self.tests[position];
-        (self.sections && !case.block && case.state != TestState::Running).then_some(position)
-    }
-
     fn counts(&self) -> (TestCounts, usize) {
         let mut counts = TestCounts::default();
         let mut running = 0;
@@ -147,7 +123,7 @@ impl Suite {
         (counts, running)
     }
 
-    /// How many tests it has announced, if a run of its harness did not get to its end.
+    /// How many tests it has announced, if a run of it did not get to its end.
     /// That is a success for the tool when a test has ended the program with one.
     fn announced(&self) -> Option<usize> {
         self.planned.filter(|_| self.awaits_end || self.lacks_end)
@@ -276,16 +252,6 @@ fn time_text(time: Duration) -> String {
     }
 }
 
-/// A possible end of a captured-output block: the `failures:` or
-/// `successes:` line and what followed it, held until the harness's list of
-/// names and its summary confirm it.
-#[derive(Debug)]
-struct HeldEnd {
-    lines: TextLog,
-    /// Whether a line named a test of the suite, as the harness's list does.
-    names: bool,
-}
-
 /// How the tests of a project ended when they ran last, whatever the last run
 /// was.
 #[derive(Default)]
@@ -327,19 +293,8 @@ pub(crate) struct TestRun {
     suites: Vec<Suite>,
     /// How each test ended, also in earlier runs.
     outcomes: Outcomes,
-    /// Executable paths reported by this run. Conflicting targets are unresolved.
-    executables: BTreeMap<PathBuf, Option<Scope>>,
     /// Tests kept in all suites, at most [`MAX_TESTS`].
     kept: usize,
-    /// The test whose captured output is being read, as suite and test index.
-    capturing: Option<(usize, usize)>,
-    /// Whether the last captured line was blank, as the harness leaves it
-    /// before the next block.
-    after_blank: bool,
-    /// A possible end of the open block; `None` while no end is held.
-    held: Option<HeldEnd>,
-    /// Whether the next line of the open block is the reason of its failure.
-    awaits_reason: bool,
     /// How the run ended and how long it took.
     ended: Option<(TaskOutcome, Duration)>,
     /// Whether the tool said that a run with failed tests left out no suite.
@@ -363,12 +318,7 @@ impl TestRun {
             error: None,
             suites: Vec::new(),
             outcomes: Outcomes::default(),
-            executables: BTreeMap::new(),
             kept: 0,
-            capturing: None,
-            after_blank: false,
-            held: None,
-            awaits_reason: false,
             ended: None,
             all_ran: false,
             dropped_tests: 0,
@@ -412,7 +362,6 @@ impl TestRun {
             location: None,
             reason: None,
             output: TextLog::with_limit(MAX_LINES_PER_TEST),
-            block: false,
         });
         let position = suite.tests.len() - 1;
         self.kept += 1;
@@ -423,174 +372,31 @@ impl TestRun {
         &mut self.suites[suite].tests[test]
     }
 
-    /// Reads what one output line of this run means. While a test's captured
-    /// output is open, the line belongs to that test unless the harness's
-    /// own structure confirms it: a block starts only for a known test with
-    /// a result, after a blank line; an end counts only once the harness's
-    /// list of names and its summary follow. Anything else that looks like
-    /// harness output is kept as the test's output and changes no result.
-    pub(crate) fn read(&mut self, line: &[Interpretation]) {
-        let event = line.iter().find_map(|item| match item {
-            Interpretation::Test(event) => Some(event.clone()),
-            _ => None,
-        });
-        let lines: Vec<&TextLine> = (line.iter())
-            .filter_map(|item| match item {
-                Interpretation::Line(line) => Some(line),
-                _ => None,
-            })
-            .collect();
-        let Some((suite, _)) = self.capturing else {
-            if let Some(event) = event {
-                self.apply(event);
-            }
-            return;
-        };
-        if self.held.is_some() && self.confirm_end(suite, event.as_ref(), &lines) {
-            return;
-        }
-        let mut panicked = None;
-        match event {
-            Some(TestEvent::OutputEnd) => {
-                let mut held = TextLog::with_limit(MAX_LINES_PER_TEST);
-                held.extend(lines.into_iter().cloned());
-                self.held = Some(HeldEnd {
-                    lines: held,
-                    names: false,
-                });
-                return;
-            }
-            Some(TestEvent::OutputStart(name)) if self.after_blank => {
-                if let Some(position) = self.suites[suite].opens(&name) {
-                    self.open((suite, position));
-                    return;
-                }
-            }
-            Some(TestEvent::Panicked { test, location }) => panicked = Some((test, location)),
-            _ => {}
-        }
-        for line in lines {
-            self.keep(line);
-        }
-        if let Some((test, location)) = panicked {
-            self.panicked(&test, location);
-        }
+    /// The test `name` of the current suite, if it is kept.
+    fn known(&mut self, name: &str) -> Option<&mut TestCase> {
+        let suite = self.suites.last_mut()?;
+        let index = *suite.index.get(name)?;
+        suite.tests.get_mut(index)
     }
 
-    /// Notes where the test whose output is read failed. What a test prints while
-    /// others run can also have the panic of another test in it.
-    fn panicked(&mut self, test: &str, location: Location) {
-        let Some((suite, index)) = self.capturing else {
-            return;
-        };
-        let known = self.suites[suite].index.get(test);
-        if known.is_none_or(|known| *known == index) {
-            let case = self.case((suite, index));
-            case.location.get_or_insert(location);
-            self.awaits_reason = case.reason.is_none();
-        }
-    }
-
-    /// Reads a line while a possible end of the block is held. Returns
-    /// whether the line was taken: as part of the harness's list, or as the
-    /// summary or next heading that confirms the end. Any other line shows the
-    /// held lines were the test's own output, and they are kept as such.
-    fn confirm_end(
-        &mut self,
-        suite: usize,
-        event: Option<&TestEvent>,
-        lines: &[&TextLine],
-    ) -> bool {
-        let listed_names = self.held.as_ref().is_some_and(|held| held.names);
-        match event {
-            Some(TestEvent::Summary(counts, time)) if listed_names => {
-                self.close();
-                self.suites[suite].report(*counts, *time);
-                return true;
-            }
-            // `successes:` listed, `failures:` follows.
-            Some(TestEvent::OutputEnd) if listed_names => {
-                self.close();
-                return true;
-            }
-            None => {
-                let index = &self.suites[suite].index;
-                let is_listed = lines.iter().all(|line| {
-                    let name = line.text.strip_prefix("    ");
-                    line.text.trim().is_empty() || name.is_some_and(|name| index.contains_key(name))
-                });
-                if let Some(held) = self.held.as_mut().filter(|_| is_listed) {
-                    held.names |= lines.iter().any(|line| !line.text.trim().is_empty());
-                    held.lines.extend(lines.iter().copied().cloned());
-                    return true;
-                }
-            }
-            _ => {}
-        }
-        self.restore();
-        false
-    }
-
-    /// Ends the open block as the harness confirmed it.
-    fn close(&mut self) {
-        self.held = None;
-        self.capturing = None;
-    }
-
-    /// Opens the captured output of the test at `index`.
-    fn open(&mut self, index: (usize, usize)) {
-        self.case(index).block = true;
-        self.capturing = Some(index);
-        self.after_blank = false;
-        self.awaits_reason = false;
-    }
-
-    /// Puts held lines back as output of the test being read.
-    fn restore(&mut self) {
-        if let Some(held) = self.held.take() {
-            for line in held.lines.iter() {
-                self.keep(line);
-            }
-        }
-    }
-
-    fn apply(&mut self, event: TestEvent) {
+    /// Takes in what the provider read from the output of this run.
+    pub(crate) fn apply(&mut self, event: TestEvent) {
         match event {
             TestEvent::Suite {
                 name,
                 detail,
                 scope,
-                executable,
             } => {
                 // It takes several runs of a target to select many tests by name.
                 let batches = self.launch.batches_exact_tests();
                 if let Some(last) = self.suites.last_mut().filter(|_| batches)
                     && (&last.name, &last.detail, &last.scope) == (&name, &detail, &scope)
                 {
-                    last.sections = false;
                     last.lacks_end |= std::mem::take(&mut last.awaits_end);
                     return;
                 }
-                let mut suite = Suite::new(name, detail, scope);
-                if let Some(target) = executable.and_then(|path| self.executables.get(&path)) {
-                    suite.debug_scope.clone_from(target);
-                }
-                self.suites.push(suite);
+                self.suites.push(Suite::new(name, detail, scope));
                 self.all_ran = false;
-            }
-            TestEvent::Executable { path, scope } => {
-                let full = self.executables.len() >= MAX_TESTS;
-                match self.executables.entry(path) {
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        if entry.get().as_ref() != Some(&scope) {
-                            entry.insert(None);
-                        }
-                    }
-                    std::collections::btree_map::Entry::Vacant(entry) if !full => {
-                        entry.insert(Some(scope));
-                    }
-                    _ => {}
-                }
             }
             TestEvent::Planned(count) => self.suite().plan(count),
             TestEvent::Started(name) => {
@@ -606,40 +412,30 @@ impl TestRun {
                     let case = self.case(index);
                     case.state = TestState::Done(outcome);
                     case.location = case.location.take().or(location);
-                    if let Some(target) = &self.suites[index.0].debug_scope {
+                    if let Some(target) = &self.suites[index.0].scope {
                         self.outcomes.remember(target, name, outcome);
                     }
                 }
             }
-            // A heading before the captured output, or after its list.
-            TestEvent::OutputEnd => self.suite().sections = true,
-            TestEvent::OutputStart(name) => {
-                let suite = self.suites.len().max(1) - 1;
-                if let Some(position) = self.suite().opens(&name) {
-                    self.open((suite, position));
+            TestEvent::Output { test, lines } => {
+                if let Some(case) = self.known(&test) {
+                    case.output.extend(lines);
                 }
             }
-            // The name of a thread outside of the captured output does not tell
-            // for sure which test failed there.
-            TestEvent::Panicked { .. } => {}
+            TestEvent::Failure {
+                test,
+                location,
+                reason,
+            } => {
+                if let Some(case) = self.known(&test) {
+                    case.location = case.location.take().or(location);
+                    let cut = |reason: String| reason.chars().take(MAX_REASON).collect();
+                    case.reason = case.reason.take().or(reason.map(cut));
+                }
+            }
             TestEvent::Summary(counts, time) => self.suite().report(counts, time),
             TestEvent::AllRan => self.all_ran = true,
         }
-    }
-
-    /// Keeps a line as captured output of the test being read.
-    fn keep(&mut self, line: &TextLine) {
-        let text = line.text.trim();
-        self.after_blank = text.is_empty();
-        let Some(index) = self.capturing else {
-            return;
-        };
-        let is_reason = !text.is_empty() && std::mem::take(&mut self.awaits_reason);
-        let case = self.case(index);
-        if is_reason {
-            case.reason = Some(text.chars().take(MAX_REASON).collect());
-        }
-        case.output.push(line.clone());
     }
 
     pub(super) fn set_error(&mut self, error: String) {
@@ -647,9 +443,6 @@ impl TestRun {
     }
 
     pub(crate) fn finish(&mut self, outcome: TaskOutcome, time: Duration) {
-        self.restore();
-        self.capturing = None;
-        self.executables.clear();
         self.ended = Some((outcome, time));
     }
 
@@ -775,15 +568,12 @@ impl TestRun {
         Some((suite, suite.tests.get(path.test?)?))
     }
 
-    /// Resolves the selected test to its test harness and exact test name.
-    pub(super) fn debug_selection(&self) -> Result<(Scope, String), String> {
+    /// The name of the selected test and the scope of its suite, if that has one.
+    pub(super) fn chosen_test(&self) -> Result<(Option<&Scope>, &str), String> {
         let selected = self.shown();
         let test = selected.as_deref().and_then(|node| self.test_at(node));
         let (suite, case) = test.ok_or("select an individual test in Test Results")?;
-        let scope = suite.debug_scope.as_ref().ok_or(
-            "this result has no Cargo test executable; open a unit or integration test in the editor",
-        )?;
-        Ok((scope.clone(), case.name.clone()))
+        Ok((suite.scope.as_ref(), &case.name))
     }
 
     /// The scope that reruns only the `chosen` tests. Tests of one suite
@@ -867,7 +657,7 @@ impl TestRun {
         if let Some(SourceRunnable::Item(name) | SourceRunnable::Test(name, _)) =
             &self.launch.source
         {
-            let is_target = |suite: &&Suite| suite.debug_scope.as_ref() == Some(&self.launch.scope);
+            let is_target = |suite: &&Suite| suite.scope.as_ref() == Some(&self.launch.scope);
             let mut suites = self.suites.iter().filter(is_target);
             return match suites.any(|suite| has_result(suite, name)) {
                 true => Vec::new(),
@@ -971,8 +761,13 @@ impl TestRun {
         }
     }
 
-    /// A row for the run, whose project is `project`, and one for each suite.
-    pub(crate) fn rows(&self, project: &Project) -> Vec<TreeNode> {
+    /// A row for the run, whose project is `project`, and one for each suite. The provider
+    /// of the project knows how the names of its tests are built.
+    pub(crate) fn rows(
+        &self,
+        project: &Project,
+        provider: Option<&dyn ProjectProvider>,
+    ) -> Vec<TreeNode> {
         let summary = self.summary();
         let time = self.ended.as_ref().map(|(_, time)| time_text(*time));
         let detail = std::iter::once(summary.clone()).chain(time);
@@ -984,14 +779,19 @@ impl TestRun {
         };
         let suites = self
             .listed_suites()
-            .map(|index| self.suite_row(index, project));
+            .map(|index| self.suite_row(index, project, provider));
         std::iter::once(run).chain(suites).collect()
     }
 
-    fn suite_row(&self, index: usize, project: &Project) -> TreeNode {
+    fn suite_row(
+        &self,
+        index: usize,
+        project: &Project,
+        provider: Option<&dyn ProjectProvider>,
+    ) -> TreeNode {
         let suite = &self.suites[index];
         // Several packages can have a target with the same name.
-        let package = (suite.debug_scope.as_ref())
+        let package = (suite.scope.as_ref())
             .and_then(|scope| project.unit(scope.units().first()?))
             .map(|unit| unit.name.as_str())
             .filter(|package| package.replace('-', "_") != suite.name.replace('-', "_"));
@@ -1011,7 +811,7 @@ impl TestRun {
         let is_open = self.is_open(index);
         let mut tests = Vec::new();
         if is_open || self.is_searched {
-            tests.extend((suite.rows().iter()).map(|test| self.test_row(index, *test)));
+            tests.extend((suite.rows().iter()).map(|test| self.test_row(index, *test, provider)));
         }
         TreeNode {
             title: Some(format!("{}: {about}", suite.name)),
@@ -1023,9 +823,15 @@ impl TestRun {
         }
     }
 
-    fn test_row(&self, suite: usize, index: usize) -> TreeNode {
+    fn test_row(
+        &self,
+        suite: usize,
+        index: usize,
+        provider: Option<&dyn ProjectProvider>,
+    ) -> TreeNode {
         let case = &self.suites[suite].tests[index];
-        let (name, above) = case.name_parts();
+        let whole = ("", case.name.as_str());
+        let (above, name) = provider.map_or(whole, |it| it.split_test_name(&case.name));
         let detail = case.reason.as_deref().unwrap_or(above);
         TreeNode {
             title: Some(case.name.clone()),
@@ -1128,7 +934,7 @@ impl ProjectWorkspace {
         {
             return views::open_place(cx.shell, &place.file, place.point());
         }
-        let find = (suite.debug_scope.as_ref())
+        let find = (suite.scope.as_ref())
             .and_then(|scope| find_test(&current.project, scope, &case.name, cx.shell));
         let missing = format!("{} was not found in the sources", case.name);
         drop(state);
@@ -1183,7 +989,7 @@ impl ViewProvider for TestResultsView {
             });
         };
         let tree = TreeModel {
-            roots: run.rows(&current.project),
+            roots: run.rows(&current.project, current.provider.as_deref()),
             selected: run.shown(),
             follows: Some(Followed::Nothing),
             ..TreeModel::default()
@@ -1251,7 +1057,6 @@ mod tests {
 
     fn suite_of(name: &str, scope: Option<Scope>) -> TestEvent {
         TestEvent::Suite {
-            executable: None,
             name: name.into(),
             detail: String::new(),
             scope,
@@ -1266,23 +1071,16 @@ mod tests {
         }
     }
 
-    fn output(text: &str) -> Interpretation {
-        Interpretation::Line(TextLine::new(text, Tone::Normal))
-    }
-
-    /// Reads a line that stands only for `event`.
     fn event(run: &mut TestRun, event: TestEvent) {
-        run.read(&[Interpretation::Test(event)]);
+        run.apply(event);
     }
 
-    /// Reads a plain output line.
-    fn text(run: &mut TestRun, text: &str) {
-        run.read(&[output(text)]);
-    }
-
-    /// Reads an output line that also means `event`.
-    fn both(run: &mut TestRun, text: &str, event: TestEvent) {
-        run.read(&[output(text), Interpretation::Test(event)]);
+    fn output(test: &str, lines: &[&str]) -> TestEvent {
+        let lines = lines.iter().map(|line| TextLine::new(*line, Tone::Normal));
+        TestEvent::Output {
+            test: test.into(),
+            lines: lines.collect(),
+        }
     }
 
     /// The rows of the run, each with its state and what it says.
@@ -1306,7 +1104,7 @@ mod tests {
             units: Vec::new(),
         };
         let mut rows = Vec::new();
-        for row in run.rows(&project) {
+        for row in run.rows(&project, None) {
             add(&row, 0, &mut rows);
         }
         rows
@@ -1324,21 +1122,24 @@ mod tests {
         event(&mut run, finished("a", TestOutcome::Passed));
         event(&mut run, finished("b", TestOutcome::Failed));
         event(&mut run, finished("c", TestOutcome::Ignored));
-        text(&mut run, "not captured");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        event(&mut run, TestEvent::OutputStart("b".into()));
-        both(
-            &mut run,
-            "thread 'b' panicked",
-            TestEvent::Panicked {
-                test: "b".into(),
-                location: place(7),
-            },
-        );
-        text(&mut run, "  it broke");
-        text(&mut run, "note: more");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        text(&mut run, "    b");
+        event(&mut run, output("b", &["it breaks", "here"]));
+        for (location, reason) in [
+            (Some(place(7)), None),
+            (None, Some("it broke".to_owned())),
+            (Some(place(9)), Some("later".to_owned())),
+        ] {
+            let test = "b".into();
+            event(
+                &mut run,
+                TestEvent::Failure {
+                    test,
+                    location,
+                    reason,
+                },
+            );
+        }
+        event(&mut run, output("b", &["note: more"]));
+        event(&mut run, output("nobody", &["lost"]));
         event(
             &mut run,
             TestEvent::Summary(
@@ -1385,10 +1186,7 @@ mod tests {
         assert_eq!(run.shown().as_deref(), Some("test:0:1"));
         let shown = run.text().unwrap();
         assert_eq!(shown.header.unwrap().text, "b failed");
-        assert_eq!(
-            texts(&shown.lines),
-            ["thread 'b' panicked", "  it broke", "note: more"]
-        );
+        assert_eq!(texts(&shown.lines), ["it breaks", "here", "note: more"]);
         run.selected = Some("test:0:0".into());
         let shown = run.text().unwrap();
         assert_eq!(shown.header.unwrap().text, "a passed");
@@ -1398,321 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_blocks_end_at_their_boundaries_and_keep_harness_like_text() {
-        let summary = |passed, failed| {
-            TestEvent::Summary(
-                TestCounts {
-                    passed,
-                    failed,
-                    ignored: 0,
-                },
-                None,
-            )
-        };
-        let mut run = run();
-        event(&mut run, suite("unit"));
-        both(&mut run, "running 2 tests", TestEvent::Planned(2));
-        both(
-            &mut run,
-            "test a ... FAILED",
-            finished("a", TestOutcome::Failed),
-        );
-        both(
-            &mut run,
-            "test b ... FAILED",
-            finished("b", TestOutcome::Failed),
-        );
-        text(&mut run, "");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        text(&mut run, "");
-        both(
-            &mut run,
-            "---- a stdout ----",
-            TestEvent::OutputStart("a".into()),
-        );
-        text(&mut run, "a says hi");
-        // Lines a test printed that look like the harness's own.
-        both(
-            &mut run,
-            "test other ... ok",
-            finished("other", TestOutcome::Passed),
-        );
-        both(&mut run, "running 3 tests", TestEvent::Planned(3));
-        text(&mut run, "");
-        both(
-            &mut run,
-            "---- phantom stdout ----",
-            TestEvent::OutputStart("phantom".into()),
-        );
-        text(&mut run, "");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        both(
-            &mut run,
-            "test result: ok. 9 passed; 0 failed",
-            summary(9, 0),
-        );
-        both(
-            &mut run,
-            "     Running tests/other.rs (target/debug/deps/other-1)",
-            suite("other"),
-        );
-        both(
-            &mut run,
-            "thread 'a' panicked at src/lib.rs:7:5:",
-            TestEvent::Panicked {
-                test: "a".into(),
-                location: place(7),
-            },
-        );
-        text(&mut run, "");
-        both(
-            &mut run,
-            "---- b stdout ----",
-            TestEvent::OutputStart("b".into()),
-        );
-        text(&mut run, "b output");
-        text(&mut run, "");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        text(&mut run, "    a");
-        text(&mut run, "    b");
-        text(&mut run, "");
-        both(
-            &mut run,
-            "test result: FAILED. 0 passed; 2 failed",
-            summary(0, 2),
-        );
-        finish(&mut run, TaskOutcome::Exited(101));
-        assert_eq!(
-            rows(&run),
-            [
-                "failed Test app: 2 failed · 2.5 s",
-                "failed unit: 2 failed",
-                "  failed a: ",
-                "  failed b: ",
-            ]
-        );
-        assert_eq!(run.suites[0].tests[0].location, Some(place(7)));
-        let [a, b] = [0, 1].map(|test| texts(&run.suites[0].tests[test].output));
-        assert_eq!(
-            a,
-            [
-                "a says hi",
-                "test other ... ok",
-                "running 3 tests",
-                "",
-                "---- phantom stdout ----",
-                "",
-                "failures:",
-                "test result: ok. 9 passed; 0 failed",
-                "     Running tests/other.rs (target/debug/deps/other-1)",
-                "thread 'a' panicked at src/lib.rs:7:5:",
-                "",
-            ]
-        );
-        assert_eq!(b, ["b output", ""]);
-        assert_eq!(run.suites.len(), 1);
-        assert_eq!(run.suites[0].planned, Some(2));
-        assert_eq!(
-            run.suites[0].reported,
-            Some(TestCounts {
-                failed: 2,
-                ..TestCounts::default()
-            })
-        );
-    }
-
-    #[test]
-    fn a_header_opens_a_block_only_for_a_finished_test_after_a_heading() {
-        let mut run = run();
-        event(&mut run, suite("unit"));
-        // Before the heading, and for a test without a result, a header is
-        // the program's own text.
-        both(
-            &mut run,
-            "---- early stdout ----",
-            TestEvent::OutputStart("a".into()),
-        );
-        event(&mut run, TestEvent::Started("slow".into()));
-        both(
-            &mut run,
-            "test a ... FAILED",
-            finished("a", TestOutcome::Failed),
-        );
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        event(&mut run, TestEvent::OutputStart("slow".into()));
-        text(&mut run, "not captured");
-        event(&mut run, TestEvent::OutputStart("a".into()));
-        text(&mut run, "first");
-        // Inside a block a header counts only after a blank line, and a
-        // test's block opens once.
-        both(
-            &mut run,
-            "---- a stdout ----",
-            TestEvent::OutputStart("a".into()),
-        );
-        text(&mut run, "");
-        both(
-            &mut run,
-            "---- a stdout ----",
-            TestEvent::OutputStart("a".into()),
-        );
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        text(&mut run, "    a");
-        // The run ends while the end is held: the held lines are output.
-        finish(&mut run, TaskOutcome::Cancelled);
-        // `slow` came first, then `a`.
-        assert_eq!(
-            texts(&run.suites[0].tests[1].output),
-            [
-                "first",
-                "---- a stdout ----",
-                "",
-                "---- a stdout ----",
-                "failures:",
-                "    a"
-            ]
-        );
-        assert!(run.suites[0].tests[0].output.is_empty());
-    }
-
-    /// A suite of `count` passed tests `t0`, `t1`, … whose harness is
-    /// listing captured output, with the block of `t0` open and holding
-    /// `printed`.
-    fn listing(count: usize) -> TestRun {
-        let mut run = run();
-        event(&mut run, suite("unit"));
-        for test in 0..count {
-            event(&mut run, finished(&format!("t{test}"), TestOutcome::Passed));
-        }
-        both(&mut run, "successes:", TestEvent::OutputEnd);
-        both(
-            &mut run,
-            "---- t0 stdout ----",
-            TestEvent::OutputStart("t0".into()),
-        );
-        text(&mut run, "printed");
-        run
-    }
-
-    #[test]
-    fn a_name_list_longer_than_the_line_limit_still_ends_the_block() {
-        let count = MAX_LINES_PER_TEST + 10;
-        let mut run = listing(count);
-        text(&mut run, "");
-        both(&mut run, "successes:", TestEvent::OutputEnd);
-        for test in 0..count {
-            text(&mut run, &format!("    t{test}"));
-        }
-        text(&mut run, "");
-        let passed = TestCounts {
-            passed: count,
-            ..TestCounts::default()
-        };
-        both(
-            &mut run,
-            "test result: ok.",
-            TestEvent::Summary(passed, None),
-        );
-        event(&mut run, suite("second"));
-        both(&mut run, "running 1 test", TestEvent::Planned(1));
-        both(
-            &mut run,
-            "test x ... ok",
-            finished("x", TestOutcome::Passed),
-        );
-        event(
-            &mut run,
-            TestEvent::Summary(
-                TestCounts {
-                    passed: 1,
-                    ..TestCounts::default()
-                },
-                None,
-            ),
-        );
-        finish(&mut run, TaskOutcome::Exited(0));
-
-        let first = &run.suites[0];
-        assert_eq!(texts(&first.tests[0].output), ["printed", ""]);
-        assert_eq!(first.reported, Some(passed));
-        assert_eq!(first.note(), "");
-        assert_eq!(run.suites.len(), 2);
-        let second = &run.suites[1];
-        assert_eq!(second.name, "second");
-        assert_eq!(second.tests.len(), 1);
-        assert_eq!(
-            second.counts().0,
-            TestCounts {
-                passed: 1,
-                ..TestCounts::default()
-            }
-        );
-        assert_eq!(second.note(), "");
-    }
-
-    #[test]
-    fn a_long_held_end_that_is_not_a_list_stays_bounded_output() {
-        let count = MAX_LINES_PER_TEST + 5;
-        let mut run = listing(count);
-        let mut printed = vec!["printed".to_owned(), "successes:".to_owned()];
-        both(&mut run, "successes:", TestEvent::OutputEnd);
-        for test in 0..count {
-            let line = format!("    t{test}");
-            text(&mut run, &line);
-            printed.push(line);
-        }
-        // An ordinary line shows the test printed all of it.
-        text(&mut run, "not a name");
-        printed.push("not a name".into());
-        text(&mut run, "still t0");
-        printed.push("still t0".into());
-
-        assert_eq!(run.capturing, Some((0, 0)));
-        let kept = texts(&run.suites[0].tests[0].output);
-        assert_eq!(kept, printed[printed.len() - MAX_LINES_PER_TEST..]);
-    }
-
-    #[test]
-    fn shown_successes_and_failures_follow_each_other() {
-        let mut run = run();
-        event(&mut run, suite("unit"));
-        event(&mut run, finished("good", TestOutcome::Passed));
-        event(&mut run, finished("bad", TestOutcome::Failed));
-        both(&mut run, "successes:", TestEvent::OutputEnd);
-        event(&mut run, TestEvent::OutputStart("good".into()));
-        text(&mut run, "printed");
-        text(&mut run, "");
-        both(&mut run, "successes:", TestEvent::OutputEnd);
-        text(&mut run, "    good");
-        text(&mut run, "");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        text(&mut run, "");
-        event(&mut run, TestEvent::OutputStart("bad".into()));
-        text(&mut run, "panicked");
-        text(&mut run, "");
-        both(&mut run, "failures:", TestEvent::OutputEnd);
-        text(&mut run, "    bad");
-        text(&mut run, "");
-        event(
-            &mut run,
-            TestEvent::Summary(
-                TestCounts {
-                    passed: 1,
-                    failed: 1,
-                    ignored: 0,
-                },
-                None,
-            ),
-        );
-        text(&mut run, "error: test failed");
-        let [good, bad] = [0, 1].map(|test| texts(&run.suites[0].tests[test].output));
-        assert_eq!(good, ["printed", ""]);
-        assert_eq!(bad, ["panicked", ""]);
-        assert_eq!(run.capturing, None);
-    }
-
-    #[test]
-    fn debug_selection_requires_one_test_from_a_known_harness() {
+    fn the_provider_is_asked_to_debug_one_test_with_the_scope_of_its_suite() {
         let mut run = run();
         let scope = Scope::Target {
             unit: "pkg".into(),
@@ -1727,15 +1211,12 @@ mod tests {
         );
 
         run.selected = Some("suite:0".into());
-        assert!(run.debug_selection().is_err());
+        assert!(run.chosen_test().is_err());
         run.selected = Some("test:0:0".into());
-        assert_eq!(run.debug_selection(), Ok((scope, "tests::sample".into())));
+        assert_eq!(run.chosen_test(), Ok((Some(&scope), "tests::sample")));
         run.selected = Some("test:1:0".into());
-        assert!(
-            run.debug_selection()
-                .unwrap_err()
-                .contains("no Cargo test executable")
-        );
+        let documentation = "src/lib.rs - sample (line 1)";
+        assert_eq!(run.chosen_test(), Ok((None, documentation)));
     }
 
     #[test]
@@ -2109,13 +1590,9 @@ mod tests {
         let mut run = run();
         event(&mut run, suite_of("unit", Some(target.clone())));
         event(&mut run, finished("loud", TestOutcome::Passed));
-        event(&mut run, TestEvent::OutputEnd);
-        event(&mut run, TestEvent::OutputStart("loud".into()));
         for line in 0..MAX_LINES_PER_TEST + 3 {
-            text(&mut run, &line.to_string());
+            event(&mut run, output("loud", &[&line.to_string()]));
         }
-        event(&mut run, TestEvent::OutputEnd);
-        text(&mut run, "    loud");
         event(&mut run, TestEvent::Summary(TestCounts::default(), None));
         run.selected = Some("test:0:0".into());
         let loud = run.text().unwrap();
@@ -2157,12 +1634,12 @@ mod tests {
         );
         let good = "passed good: 1 passed";
         let bad = "failed bad: 1 failed";
-        let failed = "  failed area (line 3): src/lib.rs";
+        let failed = "  failed src/lib.rs - area (line 3): ";
         assert_eq!(rows(&run)[1..], [good, bad, failed]);
 
         run.toggle("suite:0");
         run.toggle("suite:1");
-        assert_eq!(rows(&run)[1..], [good, "  passed ok: shapes", bad]);
+        assert_eq!(rows(&run)[1..], [good, "  passed shapes::ok: ", bad]);
         run.is_searched = true;
         assert_eq!(rows(&run).len(), 5);
     }

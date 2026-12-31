@@ -50,12 +50,13 @@ use retrowork_host::{
 };
 use retrowork_platform::{TextLine, TextPoint, Tone, document_file::identity};
 use retrowork_projects::{
-    ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Fix, FixPart,
-    Interpretation, Location, Project, ProjectProvider, RelatedInformation, Request, Scope,
-    SettingField, Severity, Target, TargetKind, Tools, Unit,
+    ActionId, BuildConfiguration, DebugTest, DependencyFiles, Diagnostic, DiagnosticDetails, Fix,
+    FixPart, Interpretation, Location, OutputReader, Project, ProjectProvider, RelatedInformation,
+    Request, Scope, SettingField, Severity, Target, TargetKind, Tools, Unit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use test_output::Tests;
 
 /// Module id of Cargo support.
 pub const MODULE_ID: &str = "retrowork.cargo";
@@ -649,7 +650,7 @@ fn is_artifact_target(target: &Target, built: &Value) -> bool {
 }
 
 /// Associates Cargo's test executable with its owning workspace target.
-fn test_executable(project: &Project, artifact: &Value) -> Option<retrowork_projects::TestEvent> {
+fn test_executable(project: &Project, artifact: &Value) -> Option<(PathBuf, Scope)> {
     if artifact["profile"]["test"] != true {
         return None;
     }
@@ -666,13 +667,11 @@ fn test_executable(project: &Project, artifact: &Value) -> Option<retrowork_proj
         .targets
         .iter()
         .find(|target| is_artifact_target(target, &artifact["target"]))?;
-    Some(retrowork_projects::TestEvent::Executable {
-        path,
-        scope: Scope::Target {
-            unit: unit.id.clone(),
-            target: target.id.clone(),
-        },
-    })
+    let scope = Scope::Target {
+        unit: unit.id.clone(),
+        target: target.id.clone(),
+    };
+    Some((path, scope))
 }
 
 const MAX_HARNESS_ARGUMENTS: usize = 128;
@@ -687,6 +686,72 @@ fn check_arguments(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads what Cargo and the programs that it runs print.
+struct CargoOutputReader<'a> {
+    files: &'a Files,
+    project: &'a Project,
+    tests: Tests<'a>,
+}
+
+impl CargoOutputReader<'_> {
+    /// What a line means besides the tests.
+    fn interpret(&mut self, line: &OutputLine) -> Vec<Interpretation> {
+        if line.stream == Stream::Stdout
+            && line.text.starts_with('{')
+            && let Ok(message) = serde_json::from_str::<Value>(&line.text)
+        {
+            return match message.get("reason").and_then(Value::as_str) {
+                Some("compiler-message") => message
+                    .get("message")
+                    .map(|inner| compiler_message(Sources::of(self.files, self.project), inner))
+                    .unwrap_or_default(),
+                // Build progress is reported by Cargo's status lines.
+                Some("compiler-artifact" | "build-script-executed" | "build-finished") => {
+                    if !line.truncated
+                        && let Some((program, scope)) = test_executable(self.project, &message)
+                    {
+                        self.tests.built(program, scope);
+                    }
+                    Vec::new()
+                }
+                _ => {
+                    let record =
+                        displayed_line(TextLine::output(line, Tone::Normal), line.truncated);
+                    vec![Interpretation::Line(record)]
+                }
+            };
+        }
+        let truncated = line.truncated || line.text.len() > MAX_LINE_BYTES;
+        let shown = displayed_line(TextLine::output(line, line_tone(line)), truncated);
+        vec![Interpretation::Line(shown)]
+    }
+}
+
+impl OutputReader for CargoOutputReader<'_> {
+    fn read(&mut self, line: &OutputLine) -> Vec<Interpretation> {
+        if let Some(message) = coverage::install_hint(&line.text) {
+            return vec![Interpretation::Line(TextLine::new(message, Tone::Error))];
+        }
+        let mut items = self.interpret(line);
+        let shown: Vec<_> = (items.iter())
+            .filter_map(|item| match item {
+                Interpretation::Line(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        if !shown.is_empty() {
+            let events = self.tests.read(line, &shown);
+            items.extend(events.into_iter().map(Interpretation::Test));
+        }
+        items
+    }
+
+    fn finish(&mut self) -> Vec<Interpretation> {
+        let events = self.tests.finish().into_iter();
+        events.map(Interpretation::Test).collect()
+    }
+}
+
 impl ProjectProvider for CargoProvider {
     fn actions(&self) -> &'static [retrowork_projects::ActionDefinition] {
         const ACTIONS: &[retrowork_projects::ActionDefinition] = &[
@@ -698,7 +763,7 @@ impl ProjectProvider for CargoProvider {
                 title: "Debug build",
             },
             retrowork_projects::ActionDefinition {
-                id: "cargo.debug-test",
+                id: "debug-test",
                 title: "Debug test build",
             },
             retrowork_projects::ActionDefinition {
@@ -1245,46 +1310,16 @@ impl ProjectProvider for CargoProvider {
         covering::Covering::new(place, asked)?.run(stop, tell)
     }
 
-    fn interpret(
-        &self,
-        files: &Files,
-        project: &Project,
-        line: &OutputLine,
-    ) -> Vec<Interpretation> {
-        if let Some(message) = coverage::install_hint(&line.text) {
-            return vec![Interpretation::Line(TextLine::new(message, Tone::Error))];
-        }
-        if line.stream == Stream::Stdout
-            && line.text.starts_with('{')
-            && let Ok(message) = serde_json::from_str::<Value>(&line.text)
-        {
-            return match message.get("reason").and_then(Value::as_str) {
-                Some("compiler-message") => message
-                    .get("message")
-                    .map(|inner| compiler_message(Sources::of(files, project), inner))
-                    .unwrap_or_default(),
-                Some("compiler-artifact") if !line.truncated => test_executable(project, &message)
-                    .map(Interpretation::Test)
-                    .into_iter()
-                    .collect(),
-                // Build progress is reported by Cargo's status lines.
-                Some("compiler-artifact" | "build-script-executed" | "build-finished") => {
-                    Vec::new()
-                }
-                _ => {
-                    let record =
-                        displayed_line(TextLine::output(line, Tone::Normal), line.truncated);
-                    vec![Interpretation::Line(record)]
-                }
-            };
-        }
-        let truncated = line.truncated || line.text.len() > MAX_LINE_BYTES;
-        let shown = displayed_line(TextLine::output(line, line_tone(line)), truncated);
-        let mut items = vec![Interpretation::Line(shown)];
-        if !truncated {
-            items.extend(test_output::event(project, line).map(Interpretation::Test));
-        }
-        items
+    fn output_reader<'a>(
+        &'a self,
+        files: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a> {
+        Box::new(CargoOutputReader {
+            files,
+            project,
+            tests: Tests::new(project),
+        })
     }
 
     fn collect_dependency_files(
@@ -1296,8 +1331,29 @@ impl ProjectProvider for CargoProvider {
         collect_dependency_files(project, line, files);
     }
 
-    fn reports_test_executables(&self) -> bool {
+    fn tests_print_records(&self) -> bool {
         true
+    }
+
+    fn split_test_name<'a>(&self, name: &'a str) -> (&'a str, &'a str) {
+        test_output::split_name(name)
+    }
+
+    fn debug_test(&self, scope: Option<&Scope>, test: &str) -> Result<DebugTest, String> {
+        let scope = scope.ok_or(
+            "this result has no Cargo test executable; open a unit or integration test in the editor",
+        )?;
+        if test.is_empty() || test.starts_with('-') || test.len() > 8192 || test.contains('\0') {
+            return Err("the selected test has an invalid harness name".into());
+        }
+        Ok(DebugTest {
+            scope: scope.clone(),
+            arguments: vec![
+                test.to_owned(),
+                "--exact".into(),
+                "--include-ignored".into(),
+            ],
+        })
     }
 
     fn debug_artifact(
@@ -2635,7 +2691,9 @@ mod tests {
     }
 
     fn interpret(line: OutputLine) -> Vec<Interpretation> {
-        CargoProvider.interpret(here().files(), &project(), &line)
+        let (here, project) = (here(), project());
+        let mut reader = CargoProvider.output_reader(here.files(), &project);
+        reader.read(&line)
     }
 
     fn line(text: &str, tone: Tone) -> Interpretation {
@@ -2940,6 +2998,26 @@ mod tests {
             ..stdout("long")
         };
         assert_eq!(interpret(cut), [line("long …", Tone::Normal)]);
+    }
+
+    #[test]
+    fn one_test_is_debugged_in_the_target_of_its_suite() {
+        let scope = Scope::Target {
+            unit: "app".into(),
+            target: "lib:app".into(),
+        };
+        let debug = |scope, test| CargoProvider.debug_test(scope, test);
+        let one = debug(Some(&scope), "tests::adds").unwrap();
+        assert_eq!(one.scope, scope);
+        assert_eq!(
+            one.arguments,
+            ["tests::adds", "--exact", "--include-ignored"]
+        );
+        // Documentation tests have no program that a debugger can start.
+        let refused = debug(None, "src/lib.rs - add (line 3)").unwrap_err();
+        assert!(refused.contains("no Cargo test executable"), "{refused}");
+        // A name must not turn into an option.
+        assert!(debug(Some(&scope), "--list").is_err());
     }
 
     #[test]

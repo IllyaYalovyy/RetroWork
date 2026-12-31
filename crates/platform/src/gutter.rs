@@ -97,7 +97,8 @@ pub(crate) type GutterHandler =
 #[derive(Debug, Default)]
 pub(crate) struct GutterMarks {
     owners: BTreeMap<ModuleId, Vec<Anchor>>,
-    snapshots: BTreeMap<ModuleId, Vec<(GutterMark, Tone)>>,
+    /// The snapshots of each owner by their names.
+    snapshots: BTreeMap<(ModuleId, &'static str), Vec<(GutterMark, Tone)>>,
     visible: OnceCell<Rc<[PlacedGutterMark]>>,
     generation: u64,
     next_anchor: u64,
@@ -258,6 +259,7 @@ impl GutterMarks {
     pub(crate) fn set_snapshot(
         &mut self,
         owner: &ModuleId,
+        name: &'static str,
         marks: Vec<(GutterMark, Tone)>,
         lines: usize,
     ) -> Result<(), CommandError> {
@@ -274,9 +276,9 @@ impl GutterMarks {
             return Err(CommandError::failed("Invalid gutter snapshot"));
         }
         if marks.is_empty() {
-            self.snapshots.remove(owner);
+            self.snapshots.remove(&(owner.clone(), name));
         } else {
-            self.snapshots.insert(owner.clone(), marks);
+            self.snapshots.insert((owner.clone(), name), marks);
         }
         self.refresh();
         Ok(())
@@ -311,7 +313,7 @@ impl GutterMarks {
                         anchor: Some(anchor.id),
                     })
             })
-            .chain(self.snapshots.iter().flat_map(|(owner, marks)| {
+            .chain(self.snapshots.iter().flat_map(|((owner, _), marks)| {
                 marks.iter().map(|(mark, tone)| PlacedGutterMark {
                     owner: owner.clone(),
                     mark: mark.clone(),
@@ -1714,12 +1716,24 @@ mod tests {
                 Tone::Info,
             )]
         };
-        assert!(marks.set_snapshot(&owner, snapshot(), 1).is_err());
-        marks.set_snapshot(&owner, snapshot(), 2).unwrap();
+        assert!(
+            marks
+                .set_snapshot(&owner, "coverage", snapshot(), 1)
+                .is_err()
+        );
+        marks
+            .set_snapshot(&owner, "coverage", snapshot(), 2)
+            .unwrap();
         assert_eq!(marks.visible().len(), 2);
+        // Another snapshot of the same owner takes no part of the first one away.
+        marks.set_snapshot(&owner, "tests", snapshot(), 2).unwrap();
+        assert_eq!(marks.visible().len(), 3);
+        marks.set_snapshot(&owner, "tests", Vec::new(), 2).unwrap();
         marks.clear_owner(&owner);
         assert_eq!(marks.visible()[0].mark.kind, "coverage");
-        marks.set_snapshot(&owner, Vec::new(), 2).unwrap();
+        marks
+            .set_snapshot(&owner, "coverage", Vec::new(), 2)
+            .unwrap();
         assert!(marks.visible().is_empty());
         marks
             .set(
@@ -1730,7 +1744,9 @@ mod tests {
                 Some(("Bookmark", GutterShape::Bar, Tone::Normal)),
             )
             .unwrap();
-        marks.set_snapshot(&owner, snapshot(), 2).unwrap();
+        marks
+            .set_snapshot(&owner, "coverage", snapshot(), 2)
+            .unwrap();
         marks.remap(&Rope::from_str("a\nb"), &Rope::from_str("a\nc"), None);
         assert_eq!(marks.visible().len(), 1);
         assert_eq!(marks.visible()[0].mark.kind, "bookmark");
@@ -1753,7 +1769,9 @@ mod tests {
                 )
             })
             .collect();
-        marks.set_snapshot(&owner, snapshot, 10_000).unwrap();
+        marks
+            .set_snapshot(&owner, "coverage", snapshot, 10_000)
+            .unwrap();
         let before = marks.visible();
         let git = ModuleId::literal("test.changes");
         for line in 1..=MAX_GUTTER_MARKS {

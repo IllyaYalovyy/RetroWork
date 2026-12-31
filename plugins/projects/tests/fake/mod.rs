@@ -16,15 +16,16 @@ use retrowork_host::{
     work::Works,
 };
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandError, CommandId, Dependency, FieldInput, Module,
-    ModuleManifest, Platform, TextLine, TextPoint, Tone, ViewEvent, ViewId, ViewTarget,
-    document_session, here,
+    ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentId,
+    FieldInput, Module, ModuleManifest, Platform, Shell, TextLine, TextPoint, Tone, ViewEvent,
+    ViewId, ViewTarget, document_session, here,
 };
 use retrowork_projects::{
     ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Fix, FixPart, Interpretation,
-    Language, Location, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace, Request,
-    Scope, SettingField, SettingKind, Severity, SourceRunnable, Target, TargetKind, TestEvent,
-    TestOutcome, Tools, Unit, VIEW_CONFIGURATIONS, VIEW_TREE, share_language, share_provider,
+    Language, Location, OutputReader, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace,
+    Request, Scope, SettingField, SettingKind, Severity, SourceItem, SourceRunnable, SourceTest,
+    SourceTests, Target, TargetKind, TestEvent, TestOutcome, Tools, Unit, VIEW_CONFIGURATIONS,
+    VIEW_TREE, share_language, share_provider,
 };
 use semver::Version;
 
@@ -32,7 +33,7 @@ use semver::Version;
 /// file names a target as `<kind> <name>`. Actions run `<action>.sh` with the
 /// scope as its argument. Output lines `E <file>:<line> <message>` and
 /// `W …` are diagnostics; `RUNS <count>`, `PASS <test>`, `FAIL <test> <file>:<line>`,
-/// `failures:` and `OUT <test>` are test events. It cannot select single tests, but those
+/// are test events, and all lines after `OUT <test>` are what that test printed. It cannot select single tests, but those
 /// of a module that `list.sh` prints as `<test>: test`, which are arguments after the scope. An
 /// argument `program=<path>` replaces the shell that runs the scripts. Build
 /// configurations hold a `speed`, one of those `/bin/echo` lists; `slow` is
@@ -247,72 +248,168 @@ impl ProjectProvider for FakeProvider {
         let chosen = |names: &[String]| [&spec.args[..], names].concat();
         Ok(batches.map(chosen).collect())
     }
-    fn interpret(&self, _: &Files, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        assert_ne!(line.text, "NONSENSE", "nobody can read this");
-        let mut items = vec![Interpretation::Line(TextLine::output(line, Tone::Normal))];
-        let test = match line.text.split_once(' ') {
-            Some(("RUNS", count)) => Some(TestEvent::Planned(count.parse().unwrap())),
-            Some(("PASS", name)) => Some(TestEvent::Finished {
+    fn output_reader<'a>(
+        &'a self,
+        _: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a> {
+        let mut printing = None;
+        Box::new(move |line: &OutputLine| interpret(project, line, &mut printing))
+    }
+}
+
+/// What a line means. `printing` is the test that the lines belong to.
+fn interpret(
+    project: &Project,
+    line: &OutputLine,
+    printing: &mut Option<String>,
+) -> Vec<Interpretation> {
+    assert_ne!(line.text, "NONSENSE", "nobody can read this");
+    let mut items = vec![Interpretation::Line(TextLine::output(line, Tone::Normal))];
+    let test = match line.text.split_once(' ') {
+        _ if printing.is_some() => printing.clone().map(|test| TestEvent::Output {
+            test,
+            lines: vec![TextLine::output(line, Tone::Normal)],
+        }),
+        Some(("SUITE", name)) => Some(TestEvent::Suite {
+            name: name.into(),
+            detail: String::new(),
+            scope: Some(tested()),
+        }),
+        Some(("RUNS", count)) => Some(TestEvent::Planned(count.parse().unwrap())),
+        Some(("PASS", name)) => Some(TestEvent::Finished {
+            name: name.into(),
+            outcome: TestOutcome::Passed,
+            location: None,
+        }),
+        Some(("FAIL", rest)) => rest.split_once(' ').map(|(name, place)| {
+            let (file, number) = place.split_once(':').unwrap();
+            TestEvent::Finished {
                 name: name.into(),
-                outcome: TestOutcome::Passed,
-                location: None,
-            }),
-            Some(("FAIL", rest)) => rest.split_once(' ').map(|(name, place)| {
-                let (file, number) = place.split_once(':').unwrap();
-                TestEvent::Finished {
-                    name: name.into(),
-                    outcome: TestOutcome::Failed,
-                    location: Some(Location {
-                        file: project.root.join(file),
-                        line: number.parse().unwrap(),
-                        column: 1,
-                    }),
-                }
-            }),
-            Some(("OUT", name)) => Some(TestEvent::OutputStart(name.into())),
-            _ if line.text == "failures:" => Some(TestEvent::OutputEnd),
-            _ => None,
-        };
-        items.extend(test.map(Interpretation::Test));
-        let severity = match line.text.get(..2) {
-            Some("E ") => Some(Severity::Error),
-            Some("W ") => Some(Severity::Warning),
-            _ => None,
-        };
-        if let Some(severity) = severity {
-            let rest = &line.text[2..];
-            let (place, message) = rest.split_once(' ').unwrap_or((rest, ""));
-            let (file, number) = place.split_once(':').unwrap_or((place, "1"));
-            let line = number.parse().unwrap_or(1);
-            // `E main.src:3 put 3rd for third` suggests that change of the line.
-            let words = message.strip_prefix("put ");
-            let fix = words
-                .and_then(|words| words.split_once(" for "))
-                .map(|(new, old)| Fix {
-                    title: format!("put `{new}`"),
-                    parts: vec![FixPart {
-                        start: TextPoint::new(line, 1),
-                        end: TextPoint::new(line, 1 + old.len()),
-                        lines: vec![old.into()],
-                        text: new.into(),
-                    }],
-                });
-            items.push(Interpretation::Diagnostic(Diagnostic {
-                severity,
-                message: message.to_owned(),
+                outcome: TestOutcome::Failed,
                 location: Some(Location {
                     file: project.root.join(file),
-                    line,
+                    line: number.parse().unwrap(),
                     column: 1,
                 }),
-                end: None,
-                details: Arc::new(DiagnosticDetails {
-                    fixes: fix.into_iter().collect(),
-                    ..DiagnosticDetails::default()
-                }),
-            }));
+            }
+        }),
+        Some(("OUT", name)) => {
+            *printing = Some(name.into());
+            None
         }
-        items
+        _ => None,
+    };
+    items.extend(test.map(Interpretation::Test));
+    let severity = match line.text.get(..2) {
+        Some("E ") => Some(Severity::Error),
+        Some("W ") => Some(Severity::Warning),
+        _ => None,
+    };
+    if let Some(severity) = severity {
+        let rest = &line.text[2..];
+        let (place, message) = rest.split_once(' ').unwrap_or((rest, ""));
+        let (file, number) = place.split_once(':').unwrap_or((place, "1"));
+        let line = number.parse().unwrap_or(1);
+        // `E main.src:3 put 3rd for third` suggests that change of the line.
+        let words = message.strip_prefix("put ");
+        let fix = words
+            .and_then(|words| words.split_once(" for "))
+            .map(|(new, old)| Fix {
+                title: format!("put `{new}`"),
+                parts: vec![FixPart {
+                    start: TextPoint::new(line, 1),
+                    end: TextPoint::new(line, 1 + old.len()),
+                    lines: vec![old.into()],
+                    text: new.into(),
+                }],
+            });
+        items.push(Interpretation::Diagnostic(Diagnostic {
+            severity,
+            message: message.to_owned(),
+            location: Some(Location {
+                file: project.root.join(file),
+                line,
+                column: 1,
+            }),
+            end: None,
+            details: Arc::new(DiagnosticDetails {
+                fixes: fix.into_iter().collect(),
+                ..DiagnosticDetails::default()
+            }),
+        }));
+    }
+    items
+}
+
+/// The target that has all tests.
+fn tested() -> Scope {
+    Scope::Target {
+        unit: "core".into(),
+        target: "bin:tool".into(),
+    }
+}
+
+/// Knows what sources have in these lines: `mod <name>` is a module, and `test <name>` a test
+/// of the module `tests`. All belong to one target.
+struct FakeTests(Rc<ProjectWorkspace>);
+
+impl FakeTests {
+    fn item(&self, shell: &Shell, document: DocumentId, line: &str) -> Option<SourceItem> {
+        let document = shell.document(document)?;
+        let file = document.backing_file()?;
+        let mut projects = self.0.open_projects().into_iter();
+        let runnable = match line.split_once(' ')? {
+            ("mod", name) => SourceRunnable::TestModule(name.into()),
+            ("test", "panics") => panic!("nobody can read this test"),
+            ("test", name) => SourceRunnable::Test(format!("tests::{name}"), Vec::new()),
+            _ => return None,
+        };
+        let arguments = match &runnable {
+            SourceRunnable::Test(name, _) => vec![name.clone()],
+            _ => Vec::new(),
+        };
+        Some(SourceItem {
+            runnable,
+            root: projects
+                .find(|project| file.starts_with(&project.root))?
+                .root,
+            scope: tested(),
+            arguments,
+        })
+    }
+}
+
+fn text_of(shell: &Shell, document: DocumentId) -> String {
+    let session = shell.document(document).unwrap().provider.session();
+    session.unwrap().text().to_string()
+}
+
+impl SourceTests for FakeTests {
+    fn revision(&self, _: &Shell, _: DocumentId) -> Result<u64, String> {
+        Ok(0)
+    }
+    fn in_file(&self, shell: &Shell, document: DocumentId) -> Result<Vec<SourceTest>, String> {
+        let text = text_of(shell, document);
+        let tests = (1..).zip(text.lines()).filter_map(|(line, text)| {
+            let item = self.item(shell, document, text)?;
+            matches!(item.runnable, SourceRunnable::Test(..)).then_some(SourceTest {
+                line,
+                item: Ok(item),
+            })
+        });
+        Ok(tests.collect())
+    }
+    fn at(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        place: TextPoint,
+    ) -> Result<SourceItem, String> {
+        let text = text_of(shell, document);
+        (text.lines().nth(place.line - 1))
+            .and_then(|line| self.item(shell, document, line))
+            .ok_or_else(|| "no test is here".into())
     }
 }
 
@@ -351,18 +448,7 @@ impl Module for FakeModule {
             cx.shell.set_status(format!("asked for {rule}"));
             Ok(())
         })?;
-        cx.command(command("test.test-module"), "Test a module", {
-            let workspace = workspace.clone();
-            move |cx| {
-                let root = PathBuf::from(cx.string_arg("directory")?);
-                let scope = Scope::Target {
-                    unit: "core".into(),
-                    target: "bin:tool".into(),
-                };
-                let module = SourceRunnable::TestModule("tests".into());
-                workspace.launch_source(&root, &ActionId::TEST, scope, module, Vec::new(), cx)
-            }
-        })?;
+        workspace.register_source_tests(cx, "src", Rc::new(FakeTests(workspace.clone())))?;
         cx.command(command("test.import-created"), "Import generated files", {
             let workspace = workspace.clone();
             move |cx| {

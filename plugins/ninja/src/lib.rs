@@ -12,8 +12,8 @@ use retrowork_host::{
 };
 use retrowork_platform::{TextLine, Tone};
 use retrowork_projects::{
-    ActionDefinition, ActionId, Interpretation, Project, ProjectProvider, Request, Scope, Target,
-    TargetKind, Unit, share_provider,
+    ActionDefinition, ActionId, Interpretation, OutputReader, Project, ProjectProvider, Request,
+    Scope, Target, TargetKind, Unit, share_provider,
 };
 use std::{path::Path, sync::Arc};
 
@@ -158,8 +158,10 @@ impl ProjectProvider for NinjaProvider {
         }
         Ok(ProcessSpec::new("ninja", &project.root).args(args))
     }
-    fn interpret(&self, _: &Files, _: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        vec![Interpretation::Line(TextLine::output(line, Tone::Normal))]
+    fn output_reader<'a>(&'a self, _: &'a Files, _: &'a Project) -> Box<dyn OutputReader + 'a> {
+        Box::new(|line: &OutputLine| {
+            vec![Interpretation::Line(TextLine::output(line, Tone::Normal))]
+        })
     }
 }
 

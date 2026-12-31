@@ -17,9 +17,9 @@ use retrowork_platform::{
 };
 use retrowork_projects::{
     ActionDefinition, ActionId, BuildConfiguration, COMMAND_OPEN, COMMAND_RERUN_LAST, COMMAND_RUN,
-    COMMAND_SELECT_RUN, Interpretation, Project, ProjectProvider, ProjectRegistry,
-    ProjectWorkspace, ProjectsModule, Request, STANDARD_ACTIONS, Scope, Target as ProjectTarget,
-    TargetKind, Unit, share_provider,
+    COMMAND_SELECT_RUN, OutputReader, Project, ProjectProvider, ProjectRegistry, ProjectWorkspace,
+    ProjectsModule, Request, STANDARD_ACTIONS, Scope, Target as ProjectTarget, TargetKind, Unit,
+    share_provider,
 };
 use retrowork_terminal::{
     COMMAND_CLEAR, COMMAND_CLOSE, COMMAND_COPY, COMMAND_NEW, COMMAND_OPEN as COMMAND_OPEN_HERE,
@@ -124,8 +124,8 @@ impl ProjectProvider for Greeter {
         Ok(ProcessSpec::new("/bin/sh", &project.root).args(["-c", script]))
     }
 
-    fn interpret(&self, _: &Files, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
-        Vec::new()
+    fn output_reader<'a>(&'a self, _: &'a Files, _: &'a Project) -> Box<dyn OutputReader + 'a> {
+        Box::new(|_: &OutputLine| Vec::new())
     }
 }
 

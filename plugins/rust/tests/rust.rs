@@ -22,7 +22,7 @@ use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
 use retrowork_host::{
     errands::Errands,
     files::{Access, Files, Guarded, Memory},
-    task::{Captured, OutputLine, ProcessSpec},
+    task::{Captured, ProcessSpec},
     work::Works,
 };
 use retrowork_language_server::{
@@ -40,8 +40,9 @@ use retrowork_platform::{
     here, nodes_to,
 };
 use retrowork_projects::{
-    ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, Interpretation, Project,
-    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, Tools, share_provider,
+    ActionDefinition, ActionId, COMMAND_CLOSE, COMMAND_OPEN, OutputReader, Project,
+    ProjectProvider, ProjectRegistry, ProjectWorkspace, Request, Scope, TEST_MARK, Tools,
+    share_provider,
 };
 use retrowork_rust::{RustModule, cargo_root, rust_analyzer};
 use serde_json::{Value, json};
@@ -1113,13 +1114,12 @@ impl ProjectProvider for DiscoveryCargo {
         CargoProvider.plan(project, request)
     }
 
-    fn interpret(
-        &self,
-        files: &Files,
-        project: &Project,
-        line: &OutputLine,
-    ) -> Vec<Interpretation> {
-        CargoProvider.interpret(files, project, line)
+    fn output_reader<'a>(
+        &'a self,
+        files: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a> {
+        CargoProvider.output_reader(files, project)
     }
 }
 
@@ -4275,8 +4275,8 @@ fn cursor_actions_follow_the_runnable_revision_and_server_lifecycle() {
     open_project(&mut platform, package.path());
     let id = open(&mut platform, &path);
     let session = active(&platform).1.unwrap();
-    let run = CommandId::literal("rust.run-at-cursor");
-    let test = CommandId::literal("rust.test-at-cursor");
+    let run = CommandId::literal("projects.run-at-cursor");
+    let test = CommandId::literal("projects.test-at-cursor");
     let enabled = |platform: &Platform| {
         platform.command_disabled_reason(&run, None).is_none()
             && platform.command_disabled_reason(&test, None).is_none()
@@ -4339,7 +4339,7 @@ mod other {
     open_project(&mut platform, package.path());
     open(&mut platform, &package.path().join("src/lib.rs"));
     let session = active(&platform).1.unwrap();
-    let command = CommandId::literal("rust.test-at-cursor");
+    let command = CommandId::literal("projects.test-at-cursor");
     let module = TextPoint::new(4, 5);
     session.set_cursor(module);
     settle(&mut platform, "the module runnable", |platform| {
@@ -4405,7 +4405,7 @@ mod other {
     // Beside each test in the source is how it ended.
     let marks = || -> Vec<(usize, GutterShape)> {
         let marks = session.gutter_marks();
-        let tests = marks.iter().filter(|mark| mark.mark.kind == "rust-test");
+        let tests = marks.iter().filter(|mark| mark.mark.kind == TEST_MARK);
         tests
             .map(|test| (test.mark.line, test.mark.shape))
             .collect()
@@ -4492,8 +4492,8 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
     let mut platform = platform();
     open_project(&mut platform, root);
     for (member, command, expected) in [
-        ("alpha", "rust.run-at-cursor", "1 passed"),
-        ("beta", "rust.test-at-cursor", "2 failed, 128 passed"),
+        ("alpha", "projects.run-at-cursor", "1 passed"),
+        ("beta", "projects.test-at-cursor", "2 failed, 128 passed"),
     ] {
         open(&mut platform, &root.join(member).join("tests/checks.rs"));
         active(&platform)
@@ -4579,7 +4579,10 @@ fn cursor_modules_use_the_resolved_package_and_run_all_exact_batches() {
 
     let marker = root.join("beta/fail-all");
     fs::write(&marker, "").unwrap();
-    run_module_action(&mut platform, &CommandId::literal("rust.test-at-cursor"));
+    run_module_action(
+        &mut platform,
+        &CommandId::literal("projects.test-at-cursor"),
+    );
     assert_test_counts(&platform, "130 failed");
     fs::remove_file(marker).unwrap();
 

@@ -1056,8 +1056,8 @@ mod tests {
             Err("no actions".into())
         }
 
-        fn interpret(&self, _: &Files, _: &Project, _: &task::OutputLine) -> Vec<Interpretation> {
-            Vec::new()
+        fn output_reader<'a>(&'a self, _: &'a Files, _: &'a Project) -> Box<dyn OutputReader + 'a> {
+            unreachable!()
         }
     }
 

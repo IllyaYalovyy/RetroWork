@@ -82,17 +82,18 @@ impl CommandContext<'_> {
         Ok(())
     }
 
-    /// Replaces this plugin's revision-bound marks in one operation. Supply
-    /// at most one mark per line, in ascending order. Text changes discard
-    /// the snapshot, independently of marks that track edits.
+    /// Replaces the revision-bound marks that this plugin keeps under `name` in one
+    /// operation. Supply at most one mark per line, in ascending order. Text changes
+    /// discard the snapshot, independently of marks that track edits.
     pub fn set_gutter_snapshot(
         &mut self,
         document: crate::DocumentId,
+        name: &'static str,
         revision: u64,
         marks: Vec<(crate::GutterMark, crate::Tone)>,
     ) -> Result<(), CommandError> {
         let (owner, session) = self.gutter_session(document)?;
-        session.set_gutter_snapshot(owner, revision, marks)
+        session.set_gutter_snapshot(owner, name, revision, marks)
     }
 
     /// Replaces the lines that this plugin tints in an open source, which may

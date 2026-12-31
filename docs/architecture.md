@@ -1192,7 +1192,8 @@ with the `ProjectRegistry` service:
 | `configuration_facts(project, tools)` → facts | custom profiles of the workspace manifest, `rustc --print target-list` |
 | `build_settings(project, facts)` → dialog fields | profile, features, all features, no default features, target triple, Cargo arguments |
 | `check_build_configuration(project, facts, configuration)` | names checked against metadata and facts |
-| `interpret(files, project, line)` → output lines and diagnostics | `compiler-message` JSON to located diagnostics, including Clippy lint names |
+| `output_reader(files, project)` → output lines, diagnostics and test events | `compiler-message` JSON to located diagnostics, including Clippy lint names; the test harness's text to suites, results and the output of each test |
+| `debug_test(scope, test)` → target and arguments, or a reason | the target of the suite with an exact filter; none for documentation tests |
 | `produces_documentation(action)` and `documentation_index(project, scope, line)` | Doc opts into the runner's larger limit for stdout records and reads the local HTML index from a matching Cargo `compiler-artifact` record |
 | `prepare_coverage(files, project, build, spec)` | Gives the Cargo process a private JSON output path and supplies the reader of that for successful exits |
 | `covering_tests(place, asked, stop, tell)` | Builds the tests with coverage and runs each of them by itself, to tell which lines it runs in the package of the file |
@@ -1338,7 +1339,9 @@ with choices. Other modules read the configuration in effect with
 the Rust module restarts rust-analyzer when the options it derives change.
 Providers without build settings, such as Ninja, have no configurations.
 
-The Rust module probes `experimental/runnables` for the active document after
+Projects runs what is at the caret and the marked tests of a file, and a module that
+registers `SourceTests` for the file's extension tells which these are. The Rust
+module does. It probes `experimental/runnables` for the active document after
 the language client synchronizes it. The cache belongs to the document
 revision and server analysis cycle. The adapter checks the caret against
 the reply's source ranges in the negotiated position encoding and chooses
@@ -1368,8 +1371,7 @@ shows its output under Build in Output, and the project keeps the previous test 
 for the two test-specific rerun commands.
 
 `testing.rs` keeps the last test run of each project. It reads the provider's
-test events and gives every test the lines between the start and the end of
-its captured output. Test Results is a `ViewContent::TreeText`: rows for the
+test events, which also have what each test printed. Test Results is a `ViewContent::TreeText`: rows for the
 run, its suites and the tests of the open suites, and beside them the lines of
 the selected test, or the whole output of the task when these are empty for a
 failure or no test is selected. Suites sort their tests once for each change
@@ -1579,8 +1581,9 @@ line and a plugin-defined kind. A mark also carries a short description.
 Ownership follows the command or completion's module. A module can clear
 its own marks, including hidden ones, with `clear_gutter_marks`. The platform
 rejects stale revisions and limits each editable document to 256 marks.
-Coverage uses `set_gutter_snapshot` for a separately bounded set of
-annotations tied to one source revision. An edit or reload discards the
+Coverage, comments and the marks beside tests use `set_gutter_snapshot` for separately
+bounded sets of annotations tied to one source revision. A module can have several, each
+with a name. An edit or reload discards the
 snapshot, and Projects sets the next one before the edit is drawn. This lets
 coverage and edit-tracking marks coexist in the same strip.
 
@@ -3127,11 +3130,11 @@ and hands it to Rust only after the build completes successfully. The
 launch retains the approved run configuration through saving, discovery
 and building. Cancelled saves and stopped builds cannot start an adapter.
 
-Projects resolves **Debug Test** from a selected Test Results case and its
-suite's Cargo target. When suite names collide, Projects matches the
-executable in the suite header to Cargo's artifact record. The cursor action
-uses rust-analyzer's runnable range, package, target and test name. Both use
-the same save and task pipeline as
+For **Debug Test**, Projects gives the selected Test Results case and the scope of its
+suite to the provider, which answers with the target and the arguments. When suite names
+collide, Cargo's reader of the output matches the executable in the suite header to
+Cargo's artifact record. The cursor action uses rust-analyzer's runnable range,
+package, target and test name. Both use the same save and task pipeline as
 binary debugging. Cargo runs `test --no-run` with debug information enabled.
 The artifact must belong to the requested package and target and be marked
 as a test build. The adapter launches the reported executable from the package

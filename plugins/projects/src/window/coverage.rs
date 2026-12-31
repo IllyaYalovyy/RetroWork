@@ -19,6 +19,8 @@ pub(super) const VIEW: &str = "projects.coverage";
 pub const COMMAND_NEXT_UNCOVERED: &str = "projects.next-uncovered-line";
 /// Why a document that shows changes cannot go to an uncovered line.
 pub const NOT_MEASURED: &str = "Run Test Changes with Coverage first";
+/// The snapshot of the marks beside measured lines.
+const MARKS: &str = "coverage";
 
 /// What is known of the tests that run the files of a folder.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -215,7 +217,7 @@ impl ProjectWorkspace {
         });
         editor.remove_marks(cx);
         if let Some((id, revision, marks)) = marks
-            && cx.set_gutter_snapshot(id, revision, marks).is_ok()
+            && cx.set_gutter_snapshot(id, MARKS, revision, marks).is_ok()
         {
             editor.shown = next;
         }
@@ -264,7 +266,7 @@ impl Editor {
         if let Some((id, _, _)) = self.shown.take()
             && let Some(session) = cx.shell.document(id).and_then(|tab| tab.provider.session())
         {
-            cx.set_gutter_snapshot(id, session.revision(), Vec::new())
+            cx.set_gutter_snapshot(id, MARKS, session.revision(), Vec::new())
                 .ok();
         }
     }

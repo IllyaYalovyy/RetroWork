@@ -39,10 +39,11 @@ impl ProjectRegistry {
                     "duplicate action or empty action title",
                 ));
             }
-            if !STANDARD_ACTIONS
-                .iter()
-                .any(|standard| standard.id == definition.id)
-            {
+            let is_shared = action == ActionId::DEBUG_TEST
+                || STANDARD_ACTIONS
+                    .iter()
+                    .any(|standard| standard.id == definition.id);
+            if !is_shared {
                 if !definition.id.starts_with(&format!("{}.", provider.id())) {
                     return Err(ActivationError::new(
                         "custom action ID must belong to its provider",

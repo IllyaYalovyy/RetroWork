@@ -249,18 +249,22 @@ configurations. Other modules read the build configuration in effect with
 reconfigure rust-analyzer. `ProjectWorkspace::set_scope` selects a unit or
 target as the Projects tree does.
 
-A provider reports test runs with `Interpretation::Test` events (suite,
-announced count, result, captured-output section, failure place, summary). A
-suite event may name the scope that runs only that suite. Projects assembles
-the events into Test Results and follows the harness's own layout for captured
-output: a block starts with an output-start event only after the suite's
-`failures:` or `successes:` heading, for a listed test that has a result and
-no block yet, and after a blank line when another block is open. An end inside
-a block counts only once the harness's list of test names and its summary or
-next heading follow. Every other line inside a block, including text that
-looks like harness output, stays that test's output and changes no result.
-Projects flags suites whose results do not match what they announced or
-reported.
+`output_reader` returns what reads the output of one run, line by line. It may remember
+earlier lines, and tells in `finish` what is left when the tool has ended. A closure is
+enough for a tool whose lines mean something each by itself.
+
+A provider reports test runs with `Interpretation::Test` events: a suite, the
+announced count, the start and the result of a test, what a test printed, why and
+where it failed, and the summary. A suite event may name the scope that runs only that
+suite. The provider alone knows how its tool marks these, so it also tells the output
+of a test from a result that this output only looks like. Projects takes each event as
+it is, and shows the lines of `TestEvent::Output` beside the test. It flags suites whose
+results do not match what they announced or reported. `split_test_name` divides the name
+of a test into the part that groups it and its own.
+
+`debug_test` answers how to debug one test of the results: which target to build, and
+the arguments with which its program runs only this test. It gets the scope of the
+suite, if that has one, and may refuse with a reason, which the disabled command shows.
 
 A provider whose commands have options that only serve the IDE, or a launcher,
 returns the command that a person would type from `typed`. Build in Output and
@@ -285,6 +289,16 @@ A language module adds a `Language` for its file extension with `share_language`
 its function `works`. Its `test_place` finds the declaration of a test by its full name, from
 the main file of a target, so that Test Results can open a test whose place the harness
 does not name.
+
+With `ProjectWorkspace::register_source_tests` a language module tells which tests a file
+has, for a file extension. Its `SourceTests::in_file` returns the single tests with their
+lines, and `at` the innermost test, test module or program at a position, each as a
+`SourceItem` with the project, the target and the arguments. Projects has the commands
+Run at Cursor and Test at Cursor, and the marks beside the tests, which it draws again when
+`revision` changes. All of these say why nothing can run if the module returns a reason.
+A module with a debugger adds its command to the menu of the marks, `TEST_MARK`, and starts
+with `ProjectWorkspace::debug_source_test`. The Rust module answers from the runnables of
+rust-analyzer.
 
 A provider whose harness can list its tests gives the command for that from
 `plan_test_module`, and `listed_test` reads the names from its output.

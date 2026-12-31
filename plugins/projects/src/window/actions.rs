@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 use super::covering::Covering;
 use super::*;
 use crate::{
-    ActionDefinition, ActionId, BuildConfiguration, CompilerInputs, Diagnostic, Interpretation,
-    Project, ProjectProvider, Request, RunConfiguration, Scope, SourceRunnable, Target, TargetKind,
-    TestConfiguration, VerificationOutcome,
+    ActionDefinition, ActionId, BuildConfiguration, CompilerInputs, DebugTest, Diagnostic,
+    Interpretation, Project, ProjectProvider, Request, RunConfiguration, Scope, SourceRunnable,
+    Target, TargetKind, TestConfiguration, VerificationOutcome,
     configurations::Launched,
     run::{Found, RunTool, ShowDocumentation, ToolEnd, ToolEvent, Wanted},
     trial::scope_for_changes,
-    window::{module_tests::BatchRun, terminal::TerminalProgram},
+    window::{module_tests::BatchRun, source_tests::SourceItem, terminal::TerminalProgram},
 };
 
 /// How many units a label names before it only counts them.
@@ -178,8 +178,8 @@ impl ProjectWorkspace {
         provider.availability(&current.project, action, scope)
     }
 
-    /// Checks an explicit source runnable against the open project that owns it.
-    pub fn source_action_available(
+    /// Checks what a source has against the open project that owns it.
+    pub(super) fn source_action_available(
         &self,
         root: &Path,
         action: &ActionId,
@@ -199,64 +199,60 @@ impl ProjectWorkspace {
                     .as_ref()
                     .is_some_and(|current| current.project.root == root)
             })
-            .ok_or("open the runnable's Cargo project first")?;
+            .ok_or("open the project of this source first")?;
         Self::available_in(session, action, scope)?;
         Ok(session.id)
     }
 
-    /// Starts a source runnable through the project's regular save and task pipeline.
-    /// Its explicit scope and executable arguments take precedence over tree selection.
-    pub fn launch_source(
+    /// Starts what a source has through the project's regular save and task pipeline.
+    /// Its explicit scope and arguments take precedence over tree selection.
+    pub(super) fn launch_source(
         &self,
-        root: &Path,
-        action: &ActionId,
-        scope: Scope,
-        source: SourceRunnable,
-        arguments: Vec<String>,
+        item: SourceItem,
         cx: &mut CommandContext<'_>,
     ) -> Result<(), CommandError> {
-        if matches!(source, SourceRunnable::TestModule(_))
-            && (*action != ActionId::TEST || !matches!(scope, Scope::Target { .. }))
+        let action = item.action();
+        if matches!(item.runnable, SourceRunnable::TestModule(_))
+            && !matches!(item.scope, Scope::Target { .. })
         {
             return Err(CommandError::failed(
                 "a test module requires one test target",
             ));
         }
         let id = self
-            .source_session(root, action, &scope)
+            .source_session(&item.root, &action, &item.scope)
             .map_err(CommandError::failed)?;
         self.state.borrow_mut().activate(id)?;
-        let launch = Launch {
-            base: arguments.clone(),
-            arguments,
-            source: Some(source),
-            ..Launch::of(scope)
+        let source = match item.runnable {
+            // The features and the run configuration count only for a test that was
+            // chosen beside its line.
+            SourceRunnable::Test(name, _) => SourceRunnable::Item(name),
+            other => other,
         };
-        self.launch(action, launch, cx)
+        let launch = Launch {
+            base: item.arguments.clone(),
+            arguments: item.arguments,
+            source: Some(source),
+            ..Launch::of(item.scope)
+        };
+        self.launch(&action, launch, cx)
     }
 
     /// Checks that the active run configuration can launch the pointed test.
-    pub fn source_test_available(
+    pub(super) fn source_test_available(
         &self,
-        root: &Path,
         action: &ActionId,
-        scope: Scope,
-        arguments: Vec<String>,
+        test: SourceItem,
     ) -> Result<(), String> {
-        let id = self.source_session(root, action, &scope)?;
-        self.source_test_request(id, scope, arguments, None)
-            .map(drop)
+        let id = self.source_session(&test.root, action, &test.scope)?;
+        self.source_test_request(id, test).map(drop)
     }
 
-    /// Runs or debugs one exact source test, which needs these Cargo `features`,
-    /// using the active run configuration of its owning project when it names the
-    /// same Cargo target.
-    pub fn launch_source_test(
+    /// Runs or debugs one exact source test with the features that it needs, using the
+    /// active run configuration of its owning project when it names the same target.
+    pub(super) fn launch_source_test(
         &self,
-        root: &Path,
-        scope: Scope,
-        arguments: Vec<String>,
-        features: Vec<String>,
+        test: SourceItem,
         cx: &mut CommandContext<'_>,
         debugger: Option<impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static>,
     ) -> Result<(), CommandError> {
@@ -266,11 +262,11 @@ impl ProjectWorkspace {
             ActionId::TEST
         };
         let id = self
-            .source_session(root, &action, &scope)
+            .source_session(&test.root, &action, &test.scope)
             .map_err(CommandError::failed)?;
         self.state.borrow_mut().activate(id)?;
         let launch = self
-            .source_test_request(id, scope, arguments, Some(features))
+            .source_test_request(id, test)
             .map_err(CommandError::failed)?;
         if let Some(ready) = debugger {
             self.build_debug(action, launch, cx, ready)
@@ -279,30 +275,26 @@ impl ProjectWorkspace {
         }
     }
 
-    fn source_test_request(
-        &self,
-        id: u64,
-        scope: Scope,
-        mut arguments: Vec<String>,
-        features: Option<Vec<String>>,
-    ) -> Result<Launch, String> {
+    fn source_test_request(&self, id: u64, test: SourceItem) -> Result<Launch, String> {
+        let SourceItem {
+            runnable,
+            scope,
+            mut arguments,
+            ..
+        } = test;
         let state = self.state.borrow();
-        let session = state.session(id).ok_or("the runnable's project closed")?;
+        let session = state.session(id).ok_or("the project of the test closed")?;
         let current = session
             .current
             .as_ref()
-            .ok_or("the runnable's project closed")?;
+            .ok_or("the project of the test closed")?;
         let provider = current.provider.as_ref().ok_or("no build-tool provider")?;
-        let name = arguments
-            .first()
-            .ok_or("the runnable has no test name")?
-            .clone();
         let run = session.configured.local.active_run.as_deref().map(|configured| {
             let run = session.configured.set.run(configured)
                 .ok_or_else(|| format!("run configuration `{configured}` is missing"))?;
             session.configured.set.check_run(run, &current.project)?;
             if !matches!(&scope, Scope::Target { unit, target } if *unit == run.unit && *target == run.target) {
-                return Err("Run configuration selects a different Cargo target".to_owned());
+                return Err("Run configuration selects a different target".to_owned());
             }
             Ok(run.clone())
         }).transpose()?;
@@ -315,10 +307,7 @@ impl ProjectWorkspace {
             base: arguments.clone(),
             arguments,
             run,
-            source: Some(match features {
-                Some(features) => SourceRunnable::Test(name, features),
-                None => SourceRunnable::Item(name),
-            }),
+            source: Some(runnable),
             ..Launch::of(scope)
         })
     }
@@ -686,7 +675,7 @@ impl ProjectWorkspace {
         self.build_debug(ActionId::DEBUG, launch, cx, ready)
     }
 
-    /// Checks whether a test result identifies one buildable harness.
+    /// Explains why the selected test result cannot be debugged now.
     pub fn debug_test_available(&self) -> Result<(), String> {
         let launch = self.debug_test_request()?;
         self.available_on(&ActionId::DEBUG_TEST, &launch.scope)
@@ -699,8 +688,11 @@ impl ProjectWorkspace {
             .tests
             .as_ref()
             .ok_or("run tests and select a result first")?;
-        let (scope, name) = run.debug_selection()?;
-        let mut launch = exact_debug_test(scope, name)?;
+        let provider = (state.active.current.as_ref())
+            .and_then(|current| current.provider.as_ref())
+            .ok_or("this project has no build-tool provider")?;
+        let (scope, name) = run.chosen_test()?;
+        let mut launch = Launch::debugging(provider.debug_test(scope, name)?);
         launch.run.clone_from(&run.launch.run);
         launch.test.clone_from(&run.launch.test);
         Ok(launch)
@@ -716,19 +708,28 @@ impl ProjectWorkspace {
         self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
     }
 
-    /// Builds one test identified by a language adapter at the cursor.
-    pub fn debug_source_test(
+    /// What debugs a test in a source, without a run configuration, and its session.
+    pub(super) fn debug_source_request(&self, test: &SourceItem) -> Result<(u64, Launch), String> {
+        let SourceRunnable::Test(name, _) = &test.runnable else {
+            return Err("place the cursor inside a single test".into());
+        };
+        let id = self.source_session(&test.root, &ActionId::DEBUG_TEST, &test.scope)?;
+        let state = self.state.borrow();
+        let provider = (state.session(id))
+            .and_then(|session| session.current.as_ref()?.provider.as_ref())
+            .ok_or("no build-tool provider")?;
+        let debugged = provider.debug_test(Some(&test.scope), name)?;
+        Ok((id, Launch::debugging(debugged)))
+    }
+
+    /// Builds one test in a source and delivers it like [`Self::debug`].
+    pub(super) fn debug_source(
         &self,
-        root: &Path,
-        scope: Scope,
-        name: String,
+        test: &SourceItem,
         cx: &mut CommandContext<'_>,
         ready: impl Fn(DebugProgram, &mut CommandContext<'_>) + 'static,
     ) -> Result<(), CommandError> {
-        let id = self
-            .source_session(root, &ActionId::DEBUG_TEST, &scope)
-            .map_err(CommandError::failed)?;
-        let launch = exact_debug_test(scope, name).map_err(CommandError::failed)?;
+        let (id, launch) = (self.debug_source_request(test)).map_err(CommandError::Failed)?;
         self.state.borrow_mut().activate(id)?;
         self.build_debug(ActionId::DEBUG_TEST, launch, cx, ready)
     }
@@ -1436,7 +1437,7 @@ impl ProjectWorkspace {
                 }
                 (first, _) => {
                     let count = first.map_or("no executable", |_| "multiple executables");
-                    let reason = format!("Cargo reported {count} for the selected target");
+                    let reason = format!("The build reported {count} for the selected target");
                     cx.shell.trace_mut().record("debug.failed", &reason);
                     cx.shell.report_failure(reason);
                 }
@@ -1546,7 +1547,7 @@ fn tools(
     let has_records = wanted.verdict
         || wanted.program.is_some()
         || wanted.documentation.is_some()
-        || *action == ActionId::TEST && provider.reports_test_executables();
+        || *action == ActionId::TEST && provider.tests_print_records();
     let tool = RunTool {
         spec,
         stdout_limit: match has_records {
@@ -1717,9 +1718,6 @@ impl Session {
             self.verification.progress(token, progress);
         }
         for line in lines {
-            if let Some(run) = self.tests_of_task() {
-                run.read(&line);
-            }
             for item in line {
                 match item {
                     Interpretation::Line(line) => self.output.push(line),
@@ -1729,7 +1727,11 @@ impl Session {
                         }
                         self.problems.push(diagnostic);
                     }
-                    Interpretation::Test(_) => {}
+                    Interpretation::Test(event) => {
+                        if let Some(run) = self.tests_of_task() {
+                            run.apply(event);
+                        }
+                    }
                 }
             }
         }
@@ -1842,17 +1844,6 @@ impl RequestedAction {
     }
 }
 
-/// Supplies a single exact filter, including when the selected test is ignored.
-fn exact_debug_test(scope: Scope, name: String) -> Result<Launch, String> {
-    if name.is_empty() || name.starts_with('-') || name.len() > 8192 || name.contains('\0') {
-        return Err("the selected test has an invalid harness name".into());
-    }
-    Ok(Launch {
-        arguments: vec![name, "--exact".into(), "--include-ignored".into()],
-        ..Launch::of(scope)
-    })
-}
-
 /// The process and warning prepared for a launch.
 pub(super) struct PreparedAction {
     spec: task::ProcessSpec,
@@ -1957,7 +1948,7 @@ fn configuration_label(
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Launch {
     pub(crate) scope: Scope,
-    /// Program arguments for Run, test harness arguments for Test.
+    /// Program arguments for Run, arguments of the tests for Test.
     pub(crate) arguments: Vec<String>,
     /// The arguments before single tests were chosen for a rerun.
     pub(crate) base: Vec<String>,
@@ -1990,6 +1981,14 @@ impl Launch {
             test: None,
             source: None,
             selected_tests: None,
+        }
+    }
+
+    /// Debugs a test as its provider says.
+    fn debugging(test: DebugTest) -> Self {
+        Self {
+            arguments: test.arguments,
+            ..Self::of(test.scope)
         }
     }
 

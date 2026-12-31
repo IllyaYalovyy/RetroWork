@@ -31,7 +31,7 @@ impl Module for LineAction {
                 };
                 (mark, Tone::Info)
             });
-            cx.set_gutter_snapshot(document.id, revision, marks.into())
+            cx.set_gutter_snapshot(document.id, "marks", revision, marks.into())
         })?;
         cx.context_menu_item(
             MenuContext::Gutter("test-line-action".into()),

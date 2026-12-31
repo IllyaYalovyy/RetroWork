@@ -29,7 +29,7 @@ use retrowork_platform::{
     dap::{self, Client, Said, requests::Command},
     host::{Host, Rest, Running},
 };
-use retrowork_projects::{DebugProgram, ProjectWorkspace};
+use retrowork_projects::{DebugProgram, ProjectWorkspace, TEST_MARK, TestPlace};
 use serde_json::Value;
 
 use crate::MODULE_ID;
@@ -747,6 +747,46 @@ fn contribute_restart(
     cx.key_binding("alt-f5", command, None)
 }
 
+/// Registers the commands that debug a test in a source: at the caret, or beside its mark.
+fn contribute_source_tests(
+    cx: &mut ActivationContext<'_>,
+    debugger: &Rc<Debugger>,
+) -> Result<(), ActivationError> {
+    let at_caret = CommandId::literal("rust.debug-test-at-cursor");
+    let at_mark = CommandId::literal("rust.debug-test-from-gutter");
+    // What the arguments of a command mean.
+    type Place = fn(Option<&Value>) -> TestPlace<'_>;
+    let commands: [(&CommandId, &str, Place); 2] = [
+        (&at_caret, "Debug Test at Cursor", |_| TestPlace::Caret),
+        (&at_mark, "Debug Test", |args| TestPlace::Mark(args)),
+    ];
+    for (command, title, place) in commands {
+        let (debugs, asked) = (debugger.clone(), debugger.clone());
+        cx.register_command(
+            CommandDefinition::new(command.clone(), title, move |cx| {
+                debugs.idle().map_err(CommandError::failed)?;
+                (debugs.workspace).debug_source_test(place(cx.args), cx, debugs.ready())
+            })
+            .available_when(move |shell, _, args| {
+                asked.idle()?;
+                (asked.workspace).debug_source_test_available(shell, place(args))
+            }),
+        )?;
+    }
+    let (menu, title) = (MenuId::literal(MENU), "Debug Test at Cursor");
+    cx.menu_item(
+        menu,
+        "debug-test-at-cursor",
+        title,
+        at_caret.clone(),
+        None,
+        2,
+    )?;
+    cx.key_binding("ctrl-shift-f5", at_caret, None)?;
+    let menu = MenuContext::Gutter(TEST_MARK.into());
+    cx.context_menu_item(menu, "debug", "Debug Test", at_mark, None, 20)
+}
+
 /// Adds the works of the debugger.
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
@@ -878,6 +918,7 @@ pub(super) fn contribute(
         None,
         202,
     )?;
+    contribute_source_tests(cx, &debugger)?;
     processes::contribute(cx, &debugger)?;
 
     let toggle = CommandId::literal(TOGGLE);

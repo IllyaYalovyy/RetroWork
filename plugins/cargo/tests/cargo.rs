@@ -31,7 +31,7 @@ use retrowork_platform::{
 use retrowork_projects::{
     ActionId, BuildConfiguration, COMMAND_BUILD, COMMAND_RERUN_FAILED, COMMAND_RERUN_TESTS,
     COMMAND_RUN, COMMAND_SAVE_TESTS, COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_SELECT_TEST,
-    COMMAND_STOP, COMMAND_TEST, CoveringNews, FindCoveringTests, Interpretation, Project,
+    COMMAND_STOP, COMMAND_TEST, CoveringNews, FindCoveringTests, OutputReader, Project,
     ProjectProvider, ProjectRegistry, ProjectWorkspace, ProjectsModule, Request, Scope,
     SettingField, Severity, TargetKind, TestOutcome, Tools, VIEW_CONFIGURATIONS, VIEW_FILES,
     VIEW_OUTPUT, VIEW_TESTS, VIEW_TREE, share_provider,
@@ -510,16 +510,15 @@ impl ProjectProvider for Isolated {
         ]);
         Ok(report)
     }
-    fn interpret(
-        &self,
-        files: &Files,
-        project: &Project,
-        line: &OutputLine,
-    ) -> Vec<Interpretation> {
-        self.0.interpret(files, project, line)
+    fn output_reader<'a>(
+        &'a self,
+        files: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a> {
+        self.0.output_reader(files, project)
     }
-    fn reports_test_executables(&self) -> bool {
-        self.0.reports_test_executables()
+    fn tests_print_records(&self) -> bool {
+        self.0.tests_print_records()
     }
     fn select_tests(
         &self,
@@ -2520,7 +2519,7 @@ fn rerunning_failures_replaces_the_run_filters() {
 }
 
 #[test]
-fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
+fn reruns_run_only_the_chosen_target() {
     let (_keep, root) = fixture("test-names");
     let mut platform = opened(&root);
     let (header, _) = act(&mut platform, COMMAND_TEST);
@@ -2567,22 +2566,15 @@ fn reruns_run_only_the_chosen_target_or_explain_why_they_cannot() {
         ]
     );
 
-    // The run of beta's failing `smoke` cannot be told apart from alpha's
-    // `tests/checks.rs`, and the name alone would run other `smoke` tests too.
+    // Beta's failing `smoke` reruns alone, although alpha has a `tests/checks.rs` too.
     let (header, _) = act(&mut platform, COMMAND_TEST);
     assert!(header.starts_with("Test test-names: failed"), "{header}");
-    let before = results(&platform);
-    let error = platform
-        .execute(&CommandId::literal(COMMAND_RERUN_FAILED), None)
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("cannot rerun only the chosen tests: smoke in checks would run too"),
-        "{error}"
+    let (command, rows) = rerun(&mut platform, COMMAND_RERUN_FAILED);
+    assert_eq!(
+        command,
+        "> CARGO_NET_OFFLINE=true cargo test -p beta --test checks --profile=dev -- smoke --exact"
     );
-    assert!(!workspace(&platform).is_running());
-    assert_eq!(results(&platform), before);
+    assert_eq!(rows[0], "Test test checks: 1 failed [failed]");
 
     // The suites after a failed one run too, and failures of several suites
     // rerun together.

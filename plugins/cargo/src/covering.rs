@@ -22,7 +22,7 @@ use retrowork_host::{
 };
 use retrowork_projects::{
     CoveringNews, CoveringTest, Diagnostic, FindCoveringTests, Project, Scope, Severity,
-    SourceLines, TestEvent,
+    SourceLines,
 };
 use serde_json::Value;
 
@@ -151,8 +151,8 @@ impl Log {
         let message: Value = serde_json::from_str(&line.text).ok()?;
         match message["reason"].as_str()? {
             "compiler-artifact" => match test_executable(project, &message) {
-                Some(TestEvent::Executable { path, scope }) => self.tests.push((path, scope)),
-                _ => (self.others).extend(message["executable"].as_str().map(str::to_owned)),
+                Some(test) => self.tests.push(test),
+                None => (self.others).extend(message["executable"].as_str().map(str::to_owned)),
             },
             "compiler-message" => {
                 let sources = Sources::of(files, project);

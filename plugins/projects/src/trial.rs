@@ -12,13 +12,13 @@ use retrowork_host::{
     task::{self, OutputLine, ProcessSpec, Stream},
     work::Cancellation,
 };
-use retrowork_platform::{Severity, trial::Trial};
+use retrowork_platform::{Severity, TextLine, trial::Trial};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    ActionId, BuildConfiguration, Diagnostic, FindCoveringTests, Interpretation, Project,
-    ProjectProvider, Request, Scope, TestEvent, TestOutcome, works,
+    ActionId, BuildConfiguration, Diagnostic, FindCoveringTests, Interpretation, OutputReader,
+    Project, ProjectProvider, Request, Scope, TestEvent, TestOutcome, works,
 };
 
 /// The most that is kept of what one test wrote, in bytes.
@@ -172,9 +172,8 @@ impl TestPlan {
         let spec = spec.map_err(|error| error.to_string())?;
         let started = Instant::now();
         let mut reader = Reader {
-            meaning: |line: &OutputLine| provider.interpret(place.files(), &self.project, line),
+            output: provider.output_reader(place.files(), &self.project),
             run: TrialRun::default(),
-            writer: None,
             begun: None,
         };
         let outcome = task::follow(place, &spec, task::MAX_STDOUT_RECORD_BYTES, |line| {
@@ -188,6 +187,7 @@ impl TestPlan {
         if stop.is_cancelled() {
             return Err("The tests were stopped".into());
         }
+        reader.finish();
         reader.run.succeeded = outcome.succeeded();
         let Reader { mut run, begun, .. } = reader;
         // Most containers forbid what the trial needs, which this tool says first.
@@ -209,30 +209,53 @@ impl TestPlan {
 }
 
 /// Takes in the output of a run.
-struct Reader<M> {
-    /// What the tool says with a line.
-    meaning: M,
+struct Reader<'a> {
+    output: Box<dyn OutputReader + 'a>,
     run: TrialRun,
-    /// The position of the test that wrote the lines that mean nothing else.
-    writer: Option<usize>,
     /// When the first test began.
     begun: Option<Instant>,
 }
 
-impl<M: Fn(&OutputLine) -> Vec<Interpretation>> Reader<M> {
+impl Reader<'_> {
     fn read(&mut self, line: &OutputLine) {
         // The tool speaks on one stream and the tests on the other. Their lines
         // can get here in another order than they were written.
         let is_from_tool = line.stream == Stream::Stderr;
-        let mut is_event = false;
-        for meaning in (self.meaning)(line) {
+        let meaning = self.output.read(line);
+        self.hear(meaning, is_from_tool);
+        if is_from_tool && !line.text.trim().is_empty() {
+            self.run.last_words.clone_from(&line.text);
+        }
+    }
+
+    fn finish(&mut self) {
+        let meaning = self.output.finish();
+        self.hear(meaning, false);
+    }
+
+    /// Takes in what the output says.
+    fn hear(&mut self, meaning: Vec<Interpretation>, is_from_tool: bool) {
+        // The line with the place of a failure is about the file of the trial, which the
+        // user does not have.
+        let names_place = meaning.iter().any(|it| {
+            matches!(it, Interpretation::Test(TestEvent::Failure { location, .. })
+                if location.is_some())
+        });
+        for meaning in meaning {
             match meaning {
-                Interpretation::Test(TestEvent::Executable { .. }) => is_event = true,
                 Interpretation::Test(event) => {
-                    is_event = true;
                     self.begun.get_or_insert_with(Instant::now);
-                    if !is_from_tool {
-                        self.hear(event);
+                    match event {
+                        _ if is_from_tool => {}
+                        TestEvent::Finished { name, outcome, .. } => self.run.tests.push(RanTest {
+                            name,
+                            outcome,
+                            output: String::new(),
+                        }),
+                        TestEvent::Output { test, lines } if !names_place => {
+                            self.keep(&test, &lines);
+                        }
+                        _ => {}
                     }
                 }
                 Interpretation::Diagnostic(problem) if problem.severity == Severity::Error => {
@@ -241,35 +264,19 @@ impl<M: Fn(&OutputLine) -> Vec<Interpretation>> Reader<M> {
                 _ => {}
             }
         }
-        if is_from_tool {
-            if !line.text.trim().is_empty() {
-                self.run.last_words.clone_from(&line.text);
-            }
-        } else if let Some(at) = self.writer.filter(|_| !is_event) {
-            let output = &mut self.run.tests[at].output;
-            if output.len() + line.text.len() < MAX_OUTPUT {
-                output.push_str(&line.text);
-                output.push('\n');
-            }
-        }
     }
 
-    /// Takes in what a line says about a test.
-    fn hear(&mut self, event: TestEvent) {
-        match event {
-            TestEvent::Finished { name, outcome, .. } => {
-                self.writer = None;
-                self.run.tests.push(RanTest {
-                    name,
-                    outcome,
-                    output: String::new(),
-                });
+    /// Keeps what the test called `name` printed, up to a limit.
+    fn keep(&mut self, name: &str, lines: &[TextLine]) {
+        let mut tests = self.run.tests.iter_mut().rev();
+        let Some(test) = tests.find(|test| test.name == name) else {
+            return;
+        };
+        for line in lines {
+            if test.output.len() + line.text.len() < MAX_OUTPUT {
+                test.output.push_str(&line.text);
+                test.output.push('\n');
             }
-            TestEvent::OutputStart(name) => {
-                self.writer = self.run.tests.iter().rposition(|test| test.name == name);
-            }
-            TestEvent::Panicked { .. } => {}
-            _ => self.writer = None,
         }
     }
 }

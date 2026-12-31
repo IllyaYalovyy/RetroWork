@@ -790,6 +790,7 @@ impl DocumentSession {
     pub(crate) fn set_gutter_snapshot(
         &self,
         owner: &ModuleId,
+        name: &'static str,
         revision: u64,
         marks: Vec<(crate::GutterMark, crate::Tone)>,
     ) -> Result<(), CommandError> {
@@ -798,7 +799,7 @@ impl DocumentSession {
             return Err(CommandError::failed("Gutter snapshot revision changed"));
         }
         let lines = state.current.len_lines(ropey::LineType::LF);
-        state.gutter.set_snapshot(owner, marks, lines)
+        state.gutter.set_snapshot(owner, name, marks, lines)
     }
 
     /// The tinted lines of the text as it is now, in the order of the plugins.

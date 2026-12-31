@@ -43,7 +43,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, Alarm, Caller, CommandContext, Contributed,
     DiagnosticDetails, Document, DocumentId, DocumentObserver, EditorText, Inbox, ModuleResource,
     OutputLog, Registry, RelatedInformation, Severity, Shell, StatusLabel, StatusPart,
-    StatusProgress, TextLine, TextModel, Tone,
+    StatusProgress, TextLine, TextModel, TextPoint, Tone,
     changes::TextChange,
     document_session::{Diagnostic, DocumentSession},
     host::{Host, Running},
@@ -1515,13 +1515,24 @@ impl LanguageServers {
         shell: &Shell,
         document: DocumentId,
     ) -> Option<(Uri, lsp_types::Position)> {
+        let caret = session_of(shell, document)?.cursor();
+        self.position_of(shell, document, caret)
+    }
+
+    /// Returns the URI and the position of `place` in the serving client's encoding.
+    pub fn position_of(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        place: TextPoint,
+    ) -> Option<(Uri, lsp_types::Position)> {
         let session = session_of(shell, document)?;
         let state = self.state.borrow();
         let tracked = state.documents.get(&document)?;
         let server = state.servers.get(tracked.server?)?;
         Some((
             tracked.uri.clone()?,
-            text::position(&session.text(), session.cursor(), server.encoding),
+            text::position(&session.text(), place, server.encoding),
         ))
     }
 

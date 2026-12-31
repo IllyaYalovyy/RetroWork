@@ -13,9 +13,9 @@ use retrowork_platform::{ActivationContext, ModuleFailure, ModuleGuard};
 
 use super::*;
 use crate::{
-    ActionDefinition, ActionId, BuildConfiguration, CoverageRead, CoveringNews, DependencyFiles,
-    FindCoveringTests, Interpretation, Project, ProjectProvider, Request, Scope, SettingField,
-    Tools, config::LogicalRoot,
+    ActionDefinition, ActionId, BuildConfiguration, CoverageRead, CoveringNews, DebugTest,
+    DependencyFiles, FindCoveringTests, OutputReader, Project, ProjectProvider, Request, Scope,
+    SettingField, Tools, config::LogicalRoot,
 };
 
 /// A build tool with the guard of its module. What identifies it stays known if that fails.
@@ -138,8 +138,16 @@ impl ProjectProvider for GuardedProvider {
         let _ = self.ask(|it| it.collect_dependency_files(project, line, files));
     }
 
-    fn reports_test_executables(&self) -> bool {
-        (self.ask(|it| it.reports_test_executables())).unwrap_or_default()
+    fn tests_print_records(&self) -> bool {
+        (self.ask(|it| it.tests_print_records())).unwrap_or_default()
+    }
+
+    fn split_test_name<'a>(&self, name: &'a str) -> (&'a str, &'a str) {
+        (self.ask(|it| it.split_test_name(name))).unwrap_or(("", name))
+    }
+
+    fn debug_test(&self, scope: Option<&Scope>, test: &str) -> Result<DebugTest, String> {
+        self.try_ask(|it| it.debug_test(scope, test))
     }
 
     fn produces_documentation(&self, action: &ActionId) -> bool {
@@ -309,13 +317,12 @@ impl ProjectProvider for GuardedProvider {
         self.inner.covering_tests(place, asked, stop, tell)
     }
 
-    fn interpret(
-        &self,
-        files: &Files,
-        project: &Project,
-        line: &OutputLine,
-    ) -> Vec<Interpretation> {
-        self.inner.interpret(files, project, line)
+    fn output_reader<'a>(
+        &'a self,
+        files: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a> {
+        self.inner.output_reader(files, project)
     }
 
     fn configuration_facts(

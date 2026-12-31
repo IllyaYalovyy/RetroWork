@@ -16,9 +16,9 @@ use std::{
 use retrowork_host::task::EXIT_GRACE;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
-    FieldInput, FieldValue, FormModel, MenuContext, Module, ModuleManifest, NameRequest,
-    PathRequest, Platform, RowKind, SourceModel, TRASH_TOOL, TableModel, TextLine, TextLog,
-    TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
+    FieldInput, FieldValue, FormModel, GutterShape, MenuContext, Module, ModuleManifest,
+    NameRequest, PathRequest, Platform, RowKind, SourceModel, TRASH_TOOL, TableModel, TextLine,
+    TextLog, TextModel, TextPoint, Tone, TreeModel, ViewContent, ViewEvent, ViewId, ViewLocation,
     ViewTarget,
     core::{self, VIEW_MESSAGES},
     document_session::{self, PendingSave},
@@ -29,8 +29,8 @@ use retrowork_projects::{
     COMMAND_RERUN_FAILED, COMMAND_RERUN_LAST, COMMAND_RERUN_TESTS, COMMAND_RUN, COMMAND_SAVE_TESTS,
     COMMAND_SELECT_BUILD, COMMAND_SELECT_RUN, COMMAND_SELECT_TEST, COMMAND_STOP, COMMAND_TEST,
     CompilerInputs, Diagnostic, DiagnosticDetails, Location, Project, ProjectWorkspace,
-    ProjectsModule, RelatedInformation, Scope, Severity, VIEW_CONFIGURATIONS, VIEW_OUTPUT,
-    VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
+    ProjectsModule, RelatedInformation, Scope, Severity, TEST_MARK, VIEW_CONFIGURATIONS,
+    VIEW_OUTPUT, VIEW_PROBLEMS, VIEW_TESTS, VIEW_TREE, VerificationOutcome,
 };
 use semver::Version;
 
@@ -2759,12 +2759,90 @@ fn a_scope_can_be_chosen_outside_the_tree() {
     assert_eq!(workspace.scope(), Scope::Project);
 }
 
+/// Puts the caret into this line of a source and tests what is there.
+fn test_at(platform: &mut Platform, path: &Path, line: usize) {
+    editor_session(platform, path).set_cursor(TextPoint::new(line, 1));
+    execute(platform, "projects.test-at-cursor").unwrap();
+}
+
+#[test]
+fn tests_run_from_their_source_in_any_language() {
+    let directory = project("echo ok\n");
+    let root = canonical(&directory);
+    let script = "shift; echo SUITE sources; case $1 in *bad) echo \"FAIL $1 main.src:3\"; exit 1;; esac; echo \"PASS $1\"\n";
+    fs::write(root.join("test.sh"), script).unwrap();
+    fs::write(root.join("tests.src"), "# two\ntest good\ntest bad\n").unwrap();
+    fs::write(root.join("broken.src"), "test panics\n").unwrap();
+    let mut platform = platform();
+    open(&mut platform, &root);
+
+    // Each test has a mark, which shows how it ended when it ran last.
+    let session = editor_session(&mut platform, &root.join("tests.src"));
+    let document = platform.shell().active_document().unwrap().id;
+    let marks = || {
+        let marks = session.gutter_marks();
+        let tests = marks.iter().filter(|mark| mark.mark.kind == TEST_MARK);
+        tests
+            .map(|test| (test.mark.line, test.mark.shape))
+            .collect::<Vec<_>>()
+    };
+    let icons = |icons: [&'static str; 2]| -> Vec<_> {
+        let lines = [2, 3].into_iter().zip(icons.map(GutterShape::Icon));
+        lines.collect()
+    };
+    settle(&mut platform, "the tests are marked", |_| {
+        marks() == icons(["play", "play"])
+    });
+    let run = command("projects.run-test-from-gutter");
+    for line in [2, 3] {
+        let revision = session.revision();
+        let click = serde_json::json!({ "document": document, "line": line, "revision": revision });
+        platform.execute(&run, Some(&click)).unwrap();
+        finish(&mut platform);
+    }
+    settle(&mut platform, "the marks tell how the tests ended", |_| {
+        marks() == icons(["circle-check", "circle-x"])
+    });
+    assert_eq!(results(&platform)[2..], ["tests::bad [failed]"]);
+
+    // The caret chooses one, too.
+    test_at(&mut platform, &root.join("tests.src"), 2);
+    finish(&mut platform);
+    assert_eq!(results(&platform)[2..], ["tests::good [passed]"]);
+    let reason = |platform: &Platform| {
+        let run = command("projects.run-at-cursor");
+        platform.command_disabled_reason(&run, None).unwrap()
+    };
+    session.set_cursor(TextPoint::new(1, 1));
+    assert_eq!(reason(&platform), "no test is here");
+
+    // The provider says why it cannot debug a result.
+    let refused = workspace(&platform).debug_test_available().unwrap_err();
+    assert_eq!(refused, "select an individual test in Test Results");
+    let test = ViewEvent::TreeSelect("test:0:0".into());
+    platform.view_event(&view(VIEW_TESTS), test).unwrap();
+    let refused = workspace(&platform).debug_test_available().unwrap_err();
+    assert_eq!(refused, "Fake cannot debug single tests");
+
+    // Files that nobody reads the tests of have none, and a panic only turns off the module
+    // that reads them.
+    fs::write(root.join("notes.txt"), "test good\n").unwrap();
+    editor_session(&mut platform, &root.join("notes.txt"));
+    let unknown = "nothing is known about tests in files of this kind";
+    assert_eq!(reason(&platform), unknown);
+    editor_session(&mut platform, &root.join("broken.src"));
+    assert!(reason(&platform).contains("Fake"), "{}", reason(&platform));
+    let modules = platform.modules();
+    let failed: Vec<_> = modules.iter().filter(|it| !it.is_active()).collect();
+    assert_eq!(failed.len(), 1);
+}
+
 #[test]
 fn test_results_list_each_test_and_reruns_keep_the_run_scope() {
     let directory = project("echo ok\n");
     fs::write(
         directory.path().join("test.sh"),
-        "echo \"testing $1\"; echo PASS good; echo 'FAIL bad main.src:3'; echo failures:; \
+        "echo \"testing $1\"; echo PASS good; echo 'FAIL bad main.src:3'; \
          echo OUT bad; echo 'printed by bad'; echo 'PASS bad'; exit 1\n",
     )
     .unwrap();
@@ -2920,9 +2998,8 @@ fn every_test_of_a_long_list_runs_although_the_window_was_busy() {
     );
     let mut platform = platform();
     open(&mut platform, &root);
-    let argument = serde_json::json!({ "directory": root });
-    let run = command("test.test-module");
-    platform.execute(&run, Some(&argument)).unwrap();
+    write("tests.src", "mod tests\n".into());
+    test_at(&mut platform, &root.join("tests.src"), 1);
     settle(&mut platform, "the tests are listed", |platform| {
         let events = platform.shell().trace().since(0);
         (events.iter()).any(|event| event.kind == "task.listing-tests")
@@ -4510,8 +4587,9 @@ fn the_run_in_test_results_is_saved_as_a_configuration() {
         "echo 'tests::one: test'; echo 'other::two: test'\n",
     )
     .unwrap();
-    let argument = serde_json::json!({ "directory": root });
-    tested(&mut platform, "test.test-module", Some(&argument));
+    fs::write(root.join("tests.src"), "mod tests\n").unwrap();
+    test_at(&mut platform, &root.join("tests.src"), 1);
+    finish(&mut platform);
     save(&mut platform, "Module");
     written(&mut platform, &root, |text| {
         text.contains("name = \"Module\"") && text.contains("module = \"tests\"")

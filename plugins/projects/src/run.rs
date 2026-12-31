@@ -9,7 +9,6 @@ use std::{
 
 use retrowork_host::{
     RunEnd, RunEvent, Stop,
-    files::Files,
     place::Place,
     run,
     task::{OutputLine, ProcessSpec, TaskOutcome},
@@ -19,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ActionId, BuildConfiguration, CargoOutput, CompilerInputs, DependencyFiles, Interpretation,
-    Project, ProjectProvider, Scope, coverage::Measured, module_tests::Listing, works,
+    OutputReader, Project, ProjectProvider, Scope, coverage::Measured, module_tests::Listing,
+    works,
 };
 
 /// Runs a tool of a project. The window hears what its lines mean.
@@ -116,7 +116,7 @@ impl Work for RunTool {
             })
             .transpose()?;
         let mut reader = Reader {
-            files,
+            output: provider.output_reader(files, &self.project),
             provider: &**provider,
             project: &self.project,
             listing: self.wanted.tests_in.as_deref().map(Listing::new),
@@ -132,6 +132,9 @@ impl Work for RunTool {
                     RunEvent::Output(lines) => reader.read(&lines),
                 });
             })?;
+        if let Some(last) = reader.finish() {
+            link.tell(last);
+        }
         let Reader {
             listing,
             dependencies,
@@ -178,7 +181,7 @@ impl Question for ShowDocumentation {
 
 /// Reads the output of a tool.
 struct Reader<'a> {
-    files: &'a Files,
+    output: Box<dyn OutputReader + 'a>,
     provider: &'a dyn ProjectProvider,
     project: &'a Project,
     wanted: &'a Wanted,
@@ -226,10 +229,25 @@ impl Reader<'_> {
             let program = provider.debug_artifact(action, project, scope, line);
             self.found.programs.extend(program);
         }
-        let mut items = provider.interpret(self.files, project, line);
+        let items = self.output.read(line);
+        Some(self.wanted_items(items))
+    }
+
+    /// What is still to be told when the tool has ended.
+    fn finish(&mut self) -> Option<ToolEvent> {
+        let items = self.output.finish();
+        let items = self.wanted_items(items);
+        (!items.is_empty()).then(|| ToolEvent::Printed {
+            lines: vec![items],
+            progress: None,
+        })
+    }
+
+    /// `items` without results of tests, if they are only listed.
+    fn wanted_items(&self, mut items: Vec<Interpretation>) -> Vec<Interpretation> {
         if self.listing.is_some() {
             items.retain(|item| !matches!(item, Interpretation::Test(_)));
         }
-        Some(items)
+        items
     }
 }

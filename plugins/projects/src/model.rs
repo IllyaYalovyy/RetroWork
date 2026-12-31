@@ -333,8 +333,8 @@ impl ActionId {
     pub const RUN: Self = Self(Cow::Borrowed("run"));
     /// Builds one executable for a debugger.
     pub const DEBUG: Self = Self(Cow::Borrowed("cargo.debug"));
-    /// Builds one test harness for a debugger.
-    pub const DEBUG_TEST: Self = Self(Cow::Borrowed("cargo.debug-test"));
+    /// Builds the program that has one test, for a debugger.
+    pub const DEBUG_TEST: Self = Self(Cow::Borrowed("debug-test"));
     /// The shared test action.
     pub const TEST: Self = Self(Cow::Borrowed("test"));
     /// Runs tests and publishes source coverage supplied by Cargo.
@@ -508,31 +508,20 @@ pub struct TestCounts {
     pub ignored: usize,
 }
 
-/// One step of a test run, read from a single output line.
+/// One step of a test run.
 ///
-/// Events after [`TestEvent::Suite`] belong to that suite. Plain output lines
-/// between [`TestEvent::OutputStart`] and the next [`TestEvent::OutputEnd`],
-/// suite or summary are the captured output of the named test.
+/// Events after [`TestEvent::Suite`] belong to that suite. The provider has already told
+/// what the tool says from what a test printed, so each event counts as it is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TestEvent {
-    /// A suite, such as one test executable, starts. `scope` runs only this
-    /// suite, when the provider can name one.
+    /// A suite, such as one program with tests, starts.
     Suite {
         /// Name of the suite, such as the one of the target.
         name: String,
         /// More about it, such as the file of its tests; empty for nothing.
         detail: String,
-        /// What a run of only this suite would target.
+        /// What runs only this suite, when the provider can name that.
         scope: Option<Scope>,
-        /// Executable named by the suite header, when one exists.
-        executable: Option<PathBuf>,
-    },
-    /// A build record identifying the target that produced a test harness.
-    Executable {
-        /// Path of the built harness.
-        path: PathBuf,
-        /// The target that produced it.
-        scope: Scope,
     },
     /// The suite announced how many tests it runs.
     Planned(usize),
@@ -547,16 +536,23 @@ pub enum TestEvent {
         /// The test's place, when the tool names it.
         location: Option<Location>,
     },
-    /// Captured output of the named test follows.
-    OutputStart(String),
-    /// The captured output section ended.
-    OutputEnd,
-    /// A panic header names the emitting thread and source location.
-    Panicked {
-        /// Name of the test that panicked.
+    /// A test that has started or finished printed something. The same lines are also
+    /// told as [`Interpretation::Line`].
+    Output {
+        /// Name of the test.
         test: String,
-        /// Where the panic happened.
-        location: Location,
+        /// What it printed, after what earlier events have.
+        lines: Vec<TextLine>,
+    },
+    /// Why a test failed, as far as the tool tells. The first place and the first reason
+    /// of a test count.
+    Failure {
+        /// Name of the test.
+        test: String,
+        /// Where it failed.
+        location: Option<Location>,
+        /// What was wrong, in one line.
+        reason: Option<String>,
     },
     /// The counts the suite reported itself, which the listed results must match,
     /// and how long it took, when the tool tells.
@@ -568,12 +564,41 @@ pub enum TestEvent {
 /// Source scope resolved by a language adapter.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceRunnable {
-    /// A program or a test function with its display label.
+    /// A program, or a test as the build configuration has it, with its display label.
     Item(String),
-    /// An exact source test with the Cargo features that it needs.
+    /// An exact source test with the features that it needs.
     Test(String, Vec<String>),
     /// A fully qualified test module in a resolved target.
     TestModule(String),
+}
+
+/// What debugs one test.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugTest {
+    /// The target to build with [`ActionId::DEBUG_TEST`]. Its program has the test.
+    pub scope: Scope,
+    /// What makes that program run only the test.
+    pub arguments: Vec<String>,
+}
+
+/// Reads what one run of a tool prints. It may remember earlier lines, so that it knows
+/// what a line belongs to.
+pub trait OutputReader {
+    /// What the next line means. This can be several items, such as a diagnostic and the
+    /// lines that render it, and also something about lines before it.
+    fn read(&mut self, line: &OutputLine) -> Vec<Interpretation>;
+
+    /// What is still to be said when the tool has ended.
+    fn finish(&mut self) -> Vec<Interpretation> {
+        Vec::new()
+    }
+}
+
+/// For tools whose lines mean something each by itself.
+impl<F: FnMut(&OutputLine) -> Vec<Interpretation>> OutputReader for F {
+    fn read(&mut self, line: &OutputLine) -> Vec<Interpretation> {
+        self(line)
+    }
 }
 
 /// What a provider may use of the place where the files of a project are.
@@ -786,10 +811,12 @@ pub trait ProjectProvider: Send + Sync {
         ))
     }
 
-    /// What one line of output from a planned invocation means. May return
-    /// several items, e.g. a diagnostic and the lines that render it.
-    fn interpret(&self, files: &Files, project: &Project, line: &OutputLine)
-    -> Vec<Interpretation>;
+    /// Reads the output of a planned invocation. Each process gets a reader of its own.
+    fn output_reader<'a>(
+        &'a self,
+        files: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a>;
 
     /// Records dependency lists identified in a successful compilation's tool output.
     fn collect_dependency_files(
@@ -800,10 +827,22 @@ pub trait ProjectProvider: Send + Sync {
     ) {
     }
 
-    /// Whether tests report executable identities in stdout records that may
-    /// exceed the ordinary line limit. The provider bounds any rendered text.
-    fn reports_test_executables(&self) -> bool {
+    /// Whether a test run prints records on stdout that may exceed the ordinary line
+    /// limit. The provider bounds any rendered text.
+    fn tests_print_records(&self) -> bool {
         false
+    }
+
+    /// Splits the name of a test into what contains it, such as its module, and its own
+    /// name, which a list shows first.
+    fn split_test_name<'a>(&self, name: &'a str) -> (&'a str, &'a str) {
+        ("", name)
+    }
+
+    /// What debugs the test that a run or the source calls `test`. `scope` is that of its
+    /// suite, if the provider named one. The error says why it cannot be debugged.
+    fn debug_test(&self, _scope: Option<&Scope>, _test: &str) -> Result<DebugTest, String> {
+        Err(format!("{} cannot debug single tests", self.name()))
     }
 
     /// Whether this action can report a documentation index in stdout records.

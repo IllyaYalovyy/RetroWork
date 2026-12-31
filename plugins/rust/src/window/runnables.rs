@@ -1,9 +1,8 @@
-//! Cargo actions for Rust source declarations supplied by rust-analyzer.
+//! Tells Projects which tests and programs a Rust source has, as rust-analyzer knows them.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Reverse,
-    collections::BTreeMap,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -12,19 +11,17 @@ use std::{
 use lsp_types::{LocationLink, Position, Uri};
 use retrowork_language_server::{LanguageServers, RequestError, RequestHandle};
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    DocumentId, DocumentObserver, GutterClick, GutterMark, GutterShape, MenuContext, MenuId, Shell,
-    Tone,
+    ActivationContext, ActivationError, CommandContext, DocumentId, DocumentObserver, Shell,
+    TextPoint,
 };
 use retrowork_projects::{
-    ActionId, MENU_RUN, ProjectWorkspace, Scope, SourceRunnable, TargetKind, TestOutcome,
+    ProjectWorkspace, Scope, SourceItem, SourceRunnable, SourceTest, SourceTests, TargetKind,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const TEST_MARK: &str = "rust-test";
+const NO_POSITION: &str = "rust-analyzer has no position for this document";
 const METHOD: &str = "experimental/runnables";
-const RUN_AT_CURSOR: &str = "rust.run-at-cursor";
 
 /// The open document and server analysis that produced the cached ranges.
 #[derive(Clone, PartialEq, Eq)]
@@ -46,13 +43,13 @@ struct Runnables {
     servers: Rc<LanguageServers>,
     projects: Rc<ProjectWorkspace>,
     probe: Rc<RefCell<Option<(Revision, Probe)>>>,
-    /// What the marks were made of: the text, and which test results.
-    marked: RefCell<Option<(Revision, u64)>>,
+    /// How many answers rust-analyzer has given.
+    answers: Rc<Cell<u64>>,
 }
 
 impl Runnables {
-    fn revision(&self, shell: &Shell) -> Result<Revision, String> {
-        let document = shell.active_document().ok_or("open a Rust source file")?;
+    fn revision_of(&self, shell: &Shell, document: DocumentId) -> Result<Revision, String> {
+        let document = shell.document(document).ok_or("open a Rust source file")?;
         let path = document
             .backing_file()
             .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
@@ -73,20 +70,6 @@ impl Runnables {
         })
     }
 
-    /// Resolves only containing source ranges, preferring the innermost item.
-    fn at_cursor(&self, shell: &Shell) -> Result<Launch, String> {
-        let revision = self.revision(shell)?;
-        let (uri, position) = self
-            .servers
-            .document_position(shell, revision.document)
-            .ok_or("rust-analyzer has no position for this document")?;
-        self.with_runnables(&revision, |runnables| {
-            let runnable = containing(runnables, &uri, position)
-                .ok_or("no runnable test or main function contains the cursor")?;
-            self.launch_for(runnable)
-        })
-    }
-
     fn with_runnables<T>(
         &self,
         revision: &Revision,
@@ -102,47 +85,16 @@ impl Runnables {
         }
     }
 
-    fn at_gutter(
-        &self,
-        shell: &Shell,
-        args: Option<&Value>,
-    ) -> Result<(Launch, Vec<String>), String> {
-        let click: GutterClick = serde_json::from_value(args.cloned().unwrap_or(Value::Null))
-            .map_err(|_| "choose a test in the source gutter")?;
-        let revision = self.revision(shell)?;
-        if click.document != revision.document || click.revision != revision.text {
-            return Err("the test declaration changed; reopen its gutter menu".into());
-        }
-        let (uri, _) = self
-            .servers
-            .document_position(shell, revision.document)
-            .ok_or("rust-analyzer has no position for this document")?;
-        self.with_runnables(&revision, |runnables| {
-            let mut tests = runnables
-                .iter()
-                .filter(|test| test.declaration_line(&uri) == Some(click.line));
-            let test = tests.next().ok_or("no runnable test on this line")?;
-            if tests.next().is_some() {
-                return Err("more than one runnable test on this line; use Test at Cursor".into());
-            }
-            let mut launch = self.launch_for(test)?;
-            if !launch.arguments.iter().any(|arg| arg == "--exact") {
-                launch.arguments.push("--exact".into());
-            }
-            Ok((launch, test.features.clone()))
-        })
-    }
-
     /// The open project and the target that `runnable` belongs to.
     fn target_of(&self, runnable: &Runnable) -> Result<(PathBuf, Scope), String> {
         let project = self
             .projects
             .project_for_package("cargo", &runnable.root)
             .filter(|project| project.root == runnable.root)
-            .ok_or("open the runnable's Cargo project first")?;
+            .ok_or("open the Cargo project of this source first")?;
         let unit = project
             .unit(&runnable.package)
-            .ok_or("the runnable's Cargo package is unavailable")?;
+            .ok_or("the Cargo package of this source is unavailable")?;
         let mut targets = unit.targets.iter().filter(|target| {
             target.kind == runnable.kind
                 && runnable
@@ -153,7 +105,7 @@ impl Runnables {
         let target = targets
             .next()
             .filter(|_| targets.next().is_none())
-            .ok_or("the runnable's Cargo target is unavailable or ambiguous")?;
+            .ok_or("the Cargo target of this source is unavailable or ambiguous")?;
         let scope = Scope::Target {
             unit: unit.id.clone(),
             target: target.id.clone(),
@@ -161,114 +113,63 @@ impl Runnables {
         Ok((project.root.clone(), scope))
     }
 
-    fn launch_for(&self, runnable: &Runnable) -> Result<Launch, String> {
+    fn item_of(&self, runnable: &Runnable) -> Result<SourceItem, String> {
         let (root, scope) = self.target_of(runnable)?;
-        self.projects
-            .source_action_available(&root, &runnable.action, &scope)?;
-        Ok(Launch {
-            source: if runnable.module {
-                SourceRunnable::TestModule(runnable.label.clone())
-            } else {
-                SourceRunnable::Item(runnable.label.clone())
-            },
+        Ok(SourceItem {
+            runnable: runnable.item.clone(),
             root,
             scope,
-            action: runnable.action.clone(),
             arguments: runnable.arguments.clone(),
         })
     }
+}
 
-    fn test_at_cursor(&self, shell: &Shell) -> Result<(Launch, String), String> {
-        let launch = self.at_cursor(shell)?;
-        if launch.action != ActionId::TEST || !matches!(launch.source, SourceRunnable::Item(_)) {
-            return Err("place the cursor inside an individual Rust test".into());
-        }
-        let name = launch
-            .arguments
-            .first()
-            .ok_or("rust-analyzer did not identify a test name")?
-            .clone();
-        self.projects.source_action_available(
-            &launch.root,
-            &ActionId::DEBUG_TEST,
-            &launch.scope,
-        )?;
-        Ok((launch, name))
+impl SourceTests for Runnables {
+    fn revision(&self, shell: &Shell, document: DocumentId) -> Result<u64, String> {
+        let revision = self.revision_of(shell, document)?;
+        self.with_runnables(&revision, |_| Ok(self.answers.get()))
     }
 
-    fn execute(&self, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
-        let launch = self.at_cursor(cx.shell).map_err(CommandError::failed)?;
-        self.projects.launch_source(
-            &launch.root,
-            &launch.action,
-            launch.scope,
-            launch.source,
-            launch.arguments,
-            cx,
-        )
+    fn in_file(&self, shell: &Shell, document: DocumentId) -> Result<Vec<SourceTest>, String> {
+        let revision = self.revision_of(shell, document)?;
+        let (uri, _) = (self.servers.document_position(shell, document)).ok_or(NO_POSITION)?;
+        self.with_runnables(&revision, |runnables| {
+            let tests = runnables.iter().filter_map(|test| {
+                Some(SourceTest {
+                    line: test.declaration_line(&uri)?,
+                    item: self.item_of(test),
+                })
+            });
+            Ok(tests.collect())
+        })
+    }
+
+    fn at(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+        place: TextPoint,
+    ) -> Result<SourceItem, String> {
+        let revision = self.revision_of(shell, document)?;
+        let position = self.servers.position_of(shell, document, place);
+        let (uri, position) = position.ok_or(NO_POSITION)?;
+        self.with_runnables(&revision, |runnables| {
+            let runnable = containing(runnables, &uri, position)
+                .ok_or("no runnable test or main function contains the cursor")?;
+            self.item_of(runnable)
+        })
     }
 }
 
 impl DocumentObserver for Runnables {
     fn update_documents(&self, cx: &mut CommandContext<'_>) {
-        let current = self.revision(cx.shell).ok();
+        let document = cx.shell.active_document().map(|document| document.id);
+        let current = document.and_then(|document| self.revision_of(cx.shell, document).ok());
         self.refresh(cx.shell, current.as_ref());
-        // The marks stay beside their lines until there are new ones, also while
-        // the analysis starts anew.
-        let Some(revision) = current else { return };
-        let results = self.projects.test_outcomes_revision();
-        let mut marked = self.marked.borrow_mut();
-        if (marked.as_ref()).is_some_and(|(shown, of)| *shown == revision && *of == results) {
-            return;
-        }
-        let Some((uri, _)) = self.servers.document_position(cx.shell, revision.document) else {
-            return;
-        };
-        if let Ok(marks) = self.with_runnables(&revision, |runnables| {
-            // A macro can make several tests in one line. A failure among them counts.
-            let mut lines = BTreeMap::new();
-            for test in runnables {
-                let Some(line) = test.declaration_line(&uri) else {
-                    continue;
-                };
-                let known = lines.entry(line).or_insert(None);
-                if *known != Some(TestOutcome::Failed) {
-                    *known = self.last_outcome(test).or(*known);
-                }
-            }
-            let marks = lines.into_iter();
-            Ok(marks.map(|(line, last)| mark(line, last)).collect())
-        }) && cx
-            .set_gutter_snapshot(revision.document, revision.text, marks)
-            .is_ok()
-        {
-            *marked = Some((revision, results));
-        }
     }
-}
-
-/// The mark of a test in `line` that ended with `last` when it ran last.
-fn mark(line: usize, last: Option<TestOutcome>) -> (GutterMark, Tone) {
-    let (icon, tone, result) = match last {
-        Some(TestOutcome::Passed) => ("circle-check", Tone::Success, "Passed. "),
-        Some(TestOutcome::Failed) => ("circle-x", Tone::Error, "Failed. "),
-        Some(TestOutcome::Ignored) | None => ("play", Tone::Success, ""),
-    };
-    let mark = GutterMark {
-        line,
-        kind: TEST_MARK.into(),
-        description: format!("{result}Run or debug Rust test"),
-        shape: GutterShape::Icon(icon),
-    };
-    (mark, tone)
 }
 
 impl Runnables {
-    fn last_outcome(&self, test: &Runnable) -> Option<TestOutcome> {
-        let (root, target) = self.target_of(test).ok()?;
-        self.projects.test_outcome(&root, &target, &test.label)
-    }
-
     fn refresh(&self, shell: &Shell, current: Option<&Revision>) {
         let mut cache = self.probe.borrow_mut();
         if cache.as_ref().is_some_and(|(key, _)| Some(key) != current) {
@@ -291,6 +192,7 @@ impl Runnables {
         }
         let reply_key = revision.clone();
         let reply_cache = Rc::downgrade(&self.probe);
+        let answers = Rc::clone(&self.answers);
         let request = self.servers.probe(
             shell,
             revision.document,
@@ -304,6 +206,7 @@ impl Runnables {
                 if let Some((key, probe)) = cache.as_mut()
                     && *key == reply_key
                 {
+                    answers.set(answers.get() + 1);
                     *probe = match result {
                         Ok(value) => serde_json::from_value::<Vec<ServerRunnable>>(value)
                             .map(|items| {
@@ -342,15 +245,6 @@ fn probe_error(error: RequestError) -> Probe {
     }
 }
 
-/// A runnable resolved to an open project's Cargo target.
-struct Launch {
-    source: SourceRunnable,
-    root: PathBuf,
-    scope: Scope,
-    action: ActionId,
-    arguments: Vec<String>,
-}
-
 /// A runnable as reported by the language server, including its containing range.
 #[derive(Deserialize)]
 struct ServerRunnable {
@@ -375,16 +269,14 @@ struct Runnable {
     package: String,
     target: Option<String>,
     kind: TargetKind,
-    action: ActionId,
-    module: bool,
-    label: String,
+    item: SourceRunnable,
+    /// The arguments of the program, or the name of a single test with its options.
     arguments: Vec<String>,
-    features: Vec<String>,
 }
 
 impl Runnable {
     fn declaration_line(&self, uri: &Uri) -> Option<usize> {
-        (self.action == ActionId::TEST && !self.module && self.location.target_uri == *uri)
+        (matches!(self.item, SourceRunnable::Test(..)) && self.location.target_uri == *uri)
             .then(|| self.location.target_selection_range.start.line as usize + 1)
     }
 
@@ -435,8 +327,8 @@ impl Runnable {
             );
         }
         let mut arguments = args.executable_args;
-        let (action, module, label) = match command.as_str() {
-            "run" if arguments.is_empty() => (ActionId::RUN, false, "main".to_owned()),
+        let item = match command.as_str() {
+            "run" if arguments.is_empty() => SourceRunnable::Item("main".to_owned()),
             "test" => {
                 let (name, options) = arguments.split_first()?;
                 if name.is_empty()
@@ -450,31 +342,32 @@ impl Runnable {
                 {
                     return None;
                 }
-                let module = !options
-                    .iter()
-                    .any(|option| option == "--exact" || option == "--include-ignored");
-                (ActionId::TEST, module, name.clone())
+                let name = name.clone();
+                let is_test =
+                    |option: &String| option == "--exact" || option == "--include-ignored";
+                let item = if options.iter().any(is_test) {
+                    if !options.iter().any(|option| option == "--exact") {
+                        arguments.push("--exact".into());
+                    }
+                    SourceRunnable::Test(name, features)
+                } else {
+                    arguments.remove(0);
+                    SourceRunnable::TestModule(name)
+                };
+                // Keep parallel test output from splitting the harness result lines.
+                arguments.retain(|argument| argument != "--nocapture");
+                item
             }
             _ => return None,
         };
-        if module {
-            arguments.remove(0);
-        }
-        if action == ActionId::TEST {
-            // Keep parallel test output from splitting the harness result lines.
-            arguments.retain(|argument| argument != "--nocapture");
-        }
         Some(Self {
             location,
             root: args.workspace_root,
             package: package.clone(),
             target,
             kind,
-            action,
-            module,
-            label,
+            item,
             arguments,
-            features,
         })
     }
 }
@@ -496,7 +389,7 @@ fn containing<'a>(
         })
 }
 
-/// Adds the cursor actions to the Run menu and observes editor revisions.
+/// Asks rust-analyzer about the file in front, and lets Projects know what it has.
 pub(super) fn contribute(
     cx: &mut ActivationContext<'_>,
     servers: &Rc<LanguageServers>,
@@ -506,135 +399,8 @@ pub(super) fn contribute(
         servers: servers.clone(),
         projects: projects.clone(),
         probe: Rc::default(),
-        marked: RefCell::default(),
+        answers: Rc::default(),
     });
     cx.observe_documents(runnables.clone());
-    for (item, title, id, order) in [
-        ("run-at-cursor", "Run at Cursor", RUN_AT_CURSOR, 100),
-        (
-            "test-at-cursor",
-            "Test at Cursor",
-            "rust.test-at-cursor",
-            101,
-        ),
-    ] {
-        let command = CommandId::literal(id);
-        let execute = runnables.clone();
-        let availability = runnables.clone();
-        cx.register_command(
-            CommandDefinition::new(command.clone(), title, move |cx| execute.execute(cx))
-                .available_when(move |shell, _, _| availability.at_cursor(shell).map(drop)),
-        )?;
-        cx.menu_item(MenuId::literal(MENU_RUN), item, title, command, None, order)?;
-    }
-    cx.key_binding("ctrl-shift-f10", CommandId::literal(RUN_AT_CURSOR), None)?;
-    for (item, title, id, action, order) in [
-        (
-            "run",
-            "Run Test",
-            "rust.run-test-from-gutter",
-            ActionId::TEST,
-            10,
-        ),
-        (
-            "debug",
-            "Debug Test",
-            "rust.debug-test-from-gutter",
-            ActionId::DEBUG_TEST,
-            20,
-        ),
-    ] {
-        let command = CommandId::literal(id);
-        let execute = runnables.clone();
-        let available = runnables.clone();
-        let check = action.clone();
-        cx.register_command(
-            CommandDefinition::new(command.clone(), title, move |cx| {
-                let (launch, features) = execute
-                    .at_gutter(cx.shell, cx.args)
-                    .map_err(CommandError::failed)?;
-                let debugger = if action == ActionId::DEBUG_TEST {
-                    let debugger = cx
-                        .services
-                        .get::<super::debugger::Debugger>()
-                        .ok_or_else(|| CommandError::failed("debugger unavailable"))?;
-                    debugger.idle().map_err(CommandError::failed)?;
-                    Some(debugger.ready())
-                } else {
-                    None
-                };
-                execute.projects.launch_source_test(
-                    &launch.root,
-                    launch.scope,
-                    launch.arguments,
-                    features,
-                    cx,
-                    debugger,
-                )
-            })
-            .available_when(move |shell, services, args| {
-                let (launch, _) = available.at_gutter(shell, args)?;
-                if check == ActionId::DEBUG_TEST {
-                    services
-                        .get::<super::debugger::Debugger>()
-                        .ok_or("debugger unavailable")?
-                        .idle()?;
-                }
-                available.projects.source_test_available(
-                    &launch.root,
-                    &check,
-                    launch.scope,
-                    launch.arguments,
-                )
-            }),
-        )?;
-        cx.context_menu_item(
-            MenuContext::Gutter(TEST_MARK.into()),
-            item,
-            title,
-            command,
-            None,
-            order,
-        )?;
-    }
-
-    let command = CommandId::literal("rust.debug-test-at-cursor");
-    cx.register_command(
-        CommandDefinition::new(command.clone(), "Debug Test at Cursor", {
-            let runnables = runnables.clone();
-            move |cx| {
-                let debugger = cx
-                    .services
-                    .get::<super::debugger::Debugger>()
-                    .ok_or_else(|| CommandError::failed("debugger unavailable"))?;
-                debugger.idle().map_err(CommandError::failed)?;
-                let (launch, name) = runnables
-                    .test_at_cursor(cx.shell)
-                    .map_err(CommandError::failed)?;
-                runnables.projects.debug_source_test(
-                    &launch.root,
-                    launch.scope,
-                    name,
-                    cx,
-                    debugger.ready(),
-                )
-            }
-        })
-        .available_when(move |shell, services, _| {
-            services
-                .get::<super::debugger::Debugger>()
-                .ok_or("debugger unavailable")?
-                .idle()?;
-            runnables.test_at_cursor(shell).map(drop)
-        }),
-    )?;
-    cx.menu_item(
-        MenuId::literal(super::debugger::MENU),
-        "debug-test-at-cursor",
-        "Debug Test at Cursor",
-        command.clone(),
-        None,
-        2,
-    )?;
-    cx.key_binding("ctrl-shift-f5", command, None)
+    projects.register_source_tests(cx, "rs", runnables)
 }

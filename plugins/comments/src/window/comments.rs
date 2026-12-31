@@ -764,7 +764,7 @@ impl Comments {
         for (document, shown) in changed {
             // A document that was closed in this turn has no editor to tint.
             let _ = cx.set_line_tints(document, shown.revision, shown.tints);
-            let _ = cx.set_gutter_snapshot(document, shown.revision, shown.marks);
+            let _ = cx.set_gutter_snapshot(document, "comments", shown.revision, shown.marks);
         }
     }
 

@@ -25,6 +25,7 @@ mod refresh;
 mod registry;
 mod saved_tests;
 mod session;
+mod source_tests;
 mod source_trees;
 mod terminal;
 mod test_setup;
@@ -48,6 +49,7 @@ pub use project_code::RunsCode;
 pub use references::{References, RenameAlone};
 pub use registry::ProjectRegistry;
 pub use session::MAX_RECENT_PROJECTS;
+pub use source_tests::{SourceItem, SourceTest, SourceTests, TEST_MARK, TestPlace};
 pub use source_trees::{SourceLink, SourceTrees, TargetSourceTree, module_id};
 pub use terminal::TerminalProgram;
 pub use verification::VerificationRun;
@@ -410,6 +412,10 @@ pub struct ProjectWorkspace {
     references: retrowork_platform::Registry<Rc<dyn References>>,
     code: retrowork_platform::Registry<Rc<dyn RunsCode>>,
     lints: retrowork_platform::Registry<Rc<dyn Lints>>,
+    /// What knows the tests in the sources, by the extension of their files.
+    source_tests: retrowork_platform::Registry<Rc<dyn SourceTests>>,
+    /// What the marks beside the tests of the file in front were made of.
+    marked_tests: Cell<Option<source_tests::Marked>>,
     file_marks: retrowork_platform::Registry<Rc<dyn FileMarks>>,
     gaps: retrowork_platform::Registry<Rc<dyn Gaps>>,
     /// Finds out what the open question for a name still has to say.
@@ -466,6 +472,8 @@ impl ProjectWorkspace {
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             code: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             lints: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            source_tests: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            marked_tests: Cell::default(),
             file_marks: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             gaps: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             explaining: RefCell::default(),
@@ -1203,6 +1211,7 @@ impl Module for ProjectsModule {
 
         cx.menu(MenuId::literal(MENU_RUN), "Run", 160)?;
         coverage::contribute(cx, &workspace)?;
+        source_tests::contribute(cx, &workspace)?;
         let open_docs = CommandId::literal("projects.open-generated-documentation");
         let generated = workspace.clone();
         let title = "Open Generated Documentation";

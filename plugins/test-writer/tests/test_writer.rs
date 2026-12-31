@@ -15,13 +15,13 @@ use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
 use retrowork_language_server::LanguageServerModule;
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DocumentKind, Module,
-    ModuleManifest, Platform, TextPoint, ViewContent, ViewEvent, ViewId, ViewTarget,
-    document_session::DocumentSession, markdown_text, test_support::write_script,
+    ModuleManifest, Platform, TextLine, TextPoint, Tone, ViewContent, ViewEvent, ViewId,
+    ViewTarget, document_session::DocumentSession, markdown_text, test_support::write_script,
 };
 use retrowork_projects::{
-    ActionDefinition, ActionId, COMMAND_OPEN, Diagnostic, Interpretation, Location, Project,
-    ProjectProvider, ProjectRegistry, ProjectsModule, Request, STANDARD_ACTIONS, Scope, Severity,
-    TestEvent, TestOutcome, Unit, share_provider,
+    ActionDefinition, ActionId, COMMAND_OPEN, Diagnostic, Interpretation, Location, OutputReader,
+    Project, ProjectProvider, ProjectRegistry, ProjectsModule, Request, STANDARD_ACTIONS, Scope,
+    Severity, TestEvent, TestOutcome, Unit, share_provider,
 };
 use retrowork_test_writer::{COMMAND_WRITE, TestWriterModule, VIEW_TESTS};
 use semver::Version;
@@ -105,33 +105,50 @@ impl ProjectProvider for Script {
             .args(["run.sh"])
             .args(names))
     }
-    fn interpret(&self, _: &Files, project: &Project, line: &OutputLine) -> Vec<Interpretation> {
-        let finished = |name: &str, outcome| TestEvent::Finished {
-            name: format!("tests::{name}"),
-            outcome,
-            location: None,
-        };
-        let (word, rest) = line.text.split_once(' ').unwrap_or_default();
-        let event = match word {
-            "PASSED" => finished(rest, TestOutcome::Passed),
-            "FAILED" => finished(rest, TestOutcome::Failed),
-            "WHY" => TestEvent::OutputStart(format!("tests::{rest}")),
-            "ERROR" => {
-                return vec![Interpretation::Diagnostic(Diagnostic {
-                    severity: Severity::Error,
-                    message: "nobody knows `broken`".into(),
-                    location: Some(Location {
-                        file: project.root.join("lib.rs"),
-                        line: rest.parse().unwrap(),
-                        column: 1,
-                    }),
-                    end: None,
-                    details: Default::default(),
-                })];
-            }
-            _ => return Vec::new(),
-        };
-        vec![Interpretation::Test(event)]
+    fn output_reader<'a>(
+        &'a self,
+        _: &'a Files,
+        project: &'a Project,
+    ) -> Box<dyn OutputReader + 'a> {
+        let mut failed = None;
+        Box::new(move |line: &OutputLine| {
+            let finished = |name: &str, outcome| TestEvent::Finished {
+                name: format!("tests::{name}"),
+                outcome,
+                location: None,
+            };
+            let (word, rest) = line.text.split_once(' ').unwrap_or_default();
+            let event = match word {
+                "PASSED" => finished(rest, TestOutcome::Passed),
+                "FAILED" => finished(rest, TestOutcome::Failed),
+                "WHY" => {
+                    failed = Some(format!("tests::{rest}"));
+                    return Vec::new();
+                }
+                "ERROR" => {
+                    return vec![Interpretation::Diagnostic(Diagnostic {
+                        severity: Severity::Error,
+                        message: "nobody knows `broken`".into(),
+                        location: Some(Location {
+                            file: project.root.join("lib.rs"),
+                            line: rest.parse().unwrap(),
+                            column: 1,
+                        }),
+                        end: None,
+                        details: Default::default(),
+                    })];
+                }
+                // The line after `WHY` tells why the test failed.
+                _ => match failed.take() {
+                    Some(test) => TestEvent::Output {
+                        test,
+                        lines: vec![TextLine::output(line, Tone::Normal)],
+                    },
+                    None => return Vec::new(),
+                },
+            };
+            vec![Interpretation::Test(event)]
+        })
     }
 }
 

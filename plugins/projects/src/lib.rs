@@ -80,10 +80,11 @@ pub use covering::{CoveringNews, CoveringTest, FindCoveringTests, SourceLines};
 pub use dep_info::{CompilerInputs, DependencyFiles};
 pub use languages::{Language, ModuleParts, ReadSource, language, share_language};
 pub use model::{
-    ActionDefinition, ActionId, BuildConfiguration, Diagnostic, DiagnosticDetails, Findings, Fix,
-    FixPart, Interpretation, Location, OpenProject, Project, ProjectProvider, RelatedInformation,
-    Request, STANDARD_ACTIONS, Scope, SettingField, SettingKind, Severity, SourceRunnable, Target,
-    TargetKind, TestCounts, TestEvent, TestOutcome, Tools, Unit,
+    ActionDefinition, ActionId, BuildConfiguration, DebugTest, Diagnostic, DiagnosticDetails,
+    Findings, Fix, FixPart, Interpretation, Location, OpenProject, OutputReader, Project,
+    ProjectProvider, RelatedInformation, Request, STANDARD_ACTIONS, Scope, SettingField,
+    SettingKind, Severity, SourceRunnable, Target, TargetKind, TestCounts, TestEvent, TestOutcome,
+    Tools, Unit,
 };
 pub use navigation::{file_id, file_id_path};
 pub use source_trees::SourceTreeTarget;

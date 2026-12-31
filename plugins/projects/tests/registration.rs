@@ -1,11 +1,11 @@
 //! Provider ownership and activation failure through the public plugin API.
-use retrowork_host::task::{Captured, OutputLine, ProcessSpec};
+use retrowork_host::task::{Captured, ProcessSpec};
 use retrowork_host::{files::Files, work::Works};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, ModuleState, Platform,
 };
 use retrowork_projects::{
-    ActionId, Interpretation, Project, ProjectProvider, ProjectRegistry, ProjectsModule, Scope,
+    ActionId, OutputReader, Project, ProjectProvider, ProjectRegistry, ProjectsModule, Scope,
     share_provider,
 };
 use semver::Version;
@@ -41,7 +41,7 @@ impl ProjectProvider for Provider {
     ) -> Result<ProcessSpec, String> {
         unreachable!()
     }
-    fn interpret(&self, _: &Files, _: &Project, _: &OutputLine) -> Vec<Interpretation> {
+    fn output_reader<'a>(&'a self, _: &'a Files, _: &'a Project) -> Box<dyn OutputReader + 'a> {
         unreachable!()
     }
 }
