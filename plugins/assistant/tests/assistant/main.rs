@@ -196,6 +196,39 @@ fn each_kind_of_question_can_have_its_own_model() {
         ),
         ["ai.example.org", "ai.example.org (qwen3.5:9b)"]
     );
+
+    let reads = |settings: &str| {
+        let fixture = Fixture::new(settings, "");
+        assert_eq!(fixture.problems(), [""; 0]);
+        let assistant = fixture.assistant();
+        [Model::Reading, Model::Confirming].map(|model| assistant.signature(model).unwrap())
+    };
+    assert_eq!(
+        reads("provider = \"claude\""),
+        ["Claude (haiku)", "Claude (sonnet)"]
+    );
+    assert_eq!(
+        reads("provider = \"codex\""),
+        ["Codex (gpt-6.2-sol)", "Codex (gpt-6.2-sol)"]
+    );
+    assert_eq!(
+        reads("provider = \"claude\"\nreading-model = \"codex:\"\nconfirming-model = \"opus\""),
+        ["Codex (gpt-6.2-sol)", "Claude (opus)"]
+    );
+    // Without a choice, whoever answers the user reads their functions. Which model of a
+    // server is right is known from there.
+    assert_eq!(
+        reads("provider = \"server\"\nmodel = \"qwen3.5:9b\""),
+        ["Local Model (qwen3.5:9b)"; 2]
+    );
+    assert_eq!(
+        reads("provider = \"claude\"\nmodel = \"server:qwen3.5:9b\"\nconfirming-model = \"opus\""),
+        ["Local Model (qwen3.5:9b)", "Claude (opus)"]
+    );
+    assert_eq!(
+        reads("provider = \"claude\"\nmodel = \"opus\""),
+        ["Claude (haiku)", "Claude (sonnet)"]
+    );
 }
 
 #[test]

@@ -13,13 +13,13 @@ use std::{
     rc::Rc,
 };
 
-use retrowork_assistant::Assistant;
+use retrowork_assistant::{Assistant, MENU_ASSISTANT};
 use retrowork_editor::{MENU_EDIT, MENU_GO};
 use retrowork_host::work::Works;
 use retrowork_platform::{
-    ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
-    Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeProvider, Shell, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider,
+    ActivationContext, ActivationError, Choice, CommandContext, CommandDefinition, CommandError,
+    CommandId, Dependency, MenuContext, MenuId, Module, ModuleManifest, NativeProvider, Shell,
+    ViewContent, ViewEvent, ViewId, ViewLocation, ViewProvider,
     core::{MENU_TOOLS, MENU_VIEW},
     review::MENU_REVIEW,
 };
@@ -27,8 +27,9 @@ use retrowork_projects::{ProjectWorkspace, VIEW_FILES, VIEW_TREE};
 use semver::Version;
 use serde_json::json;
 
-pub use comments::Comments;
-use pane::{PaneEvent, PaneModel, Reviewed};
+use crate::Level;
+pub use comments::{Comments, Unasked};
+use pane::{PaneEvent, PaneModel, Reviewed, Scope};
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.comments";
@@ -55,6 +56,11 @@ pub const COMMAND_REVIEW: &str = "comments.review";
 /// Lets the user choose code that the assistant reviews. With `{"tree": true}`
 /// the highlighted row of a project tree is offered first.
 pub const COMMAND_REVIEW_CODE: &str = "comments.review-code";
+/// Lets the user choose with `{"level": step}` how far down the list of topics the
+/// assistant comments by itself.
+pub const COMMAND_UNASKED: &str = "comments.unasked";
+/// Lists all comments, for those that the user has not looked at.
+pub const COMMAND_SHOW_UNREAD: &str = "comments.show-unread";
 /// Puts the listed comments on the clipboard.
 pub const COMMAND_COPY: &str = "comments.copy";
 
@@ -87,8 +93,7 @@ impl Module for CommentsModule {
         let workspace = cx.require_service::<ProjectWorkspace>()?;
         let assistant = cx.require_service::<Assistant>()?;
         let folder = self.folder.clone();
-        let comments = Comments::new(workspace, assistant, folder, cx);
-        let comments = Rc::new(comments);
+        let comments = Rc::new(Comments::new(workspace, assistant, folder, cx)?);
         cx.provide(Rc::clone(&comments))?;
         cx.observe_documents(comments.clone());
         cx.session_state(comments.clone())?;
@@ -104,6 +109,7 @@ impl Module for CommentsModule {
             Rc::new(Choices(Rc::clone(&comments))),
         )?;
         contribute_commands(cx, &comments)?;
+        contribute_unasked(cx, &comments)?;
         contribute_reviews(cx, &comments)
     }
 }
@@ -237,6 +243,71 @@ fn contribute_commands(
     cx.command_keywords(&copy, &["export", "markdown"])
 }
 
+/// The choice of what the assistant comments on by itself, and the way to what it did.
+fn contribute_unasked(
+    cx: &mut ActivationContext<'_>,
+    comments: &Rc<Comments>,
+) -> Result<(), ActivationError> {
+    let choose = CommandId::literal(COMMAND_UNASKED);
+    let (chosen, offered, known) = (
+        Rc::clone(comments),
+        Rc::clone(comments),
+        Rc::clone(comments),
+    );
+    let title = "Let Assistant Comment by Itself";
+    cx.register_command(
+        CommandDefinition::new(choose.clone(), title, move |cx| {
+            let level = cx.args.map(|args| args["level"].clone());
+            let level = serde_json::from_value(level.unwrap_or_default())
+                .map_err(|error| CommandError::InvalidArguments(error.to_string()))?;
+            (chosen.set_level(level, cx.shell)).map_err(CommandError::failed)
+        })
+        .requires_arguments()
+        .choices(move |_, _| levels(&offered))
+        .described_by(move |_, _| {
+            let label = known.level().label();
+            format!("Unasked comments: {}", label.to_lowercase())
+        }),
+    )?;
+    cx.command_keywords(
+        &choose,
+        &["claude", "ai", "automatic", "critical", "unasked", "warn"],
+    )?;
+    let view = ViewId::literal(VIEW_COMMENTS);
+    cx.view_action(view.clone(), "sparkles", choose.clone(), None, 0)?;
+    cx.view_action_in_words(&view, &choose)?;
+
+    let unread = CommandId::literal(COMMAND_SHOW_UNREAD);
+    let (shown, known) = (Rc::clone(comments), Rc::clone(comments));
+    let title = "Show Unread Comments";
+    cx.register_command(
+        CommandDefinition::new(unread.clone(), title, move |cx| {
+            shown.show(Scope::All);
+            cx.shell.show_view(view.clone());
+            Ok(())
+        })
+        .available_when(move |_, _, _| match known.unread() {
+            0 => Err("You have looked at all comments".into()),
+            _ => Ok(()),
+        }),
+    )?;
+    let menu = MenuId::literal(MENU_ASSISTANT);
+    cx.menu_item(menu, "unread-comments", title, unread, None, 10)
+}
+
+/// The steps of the list that the user can choose from.
+fn levels(comments: &Comments) -> Vec<Choice> {
+    let (now, nobody) = (comments.level(), comments.nobody());
+    let choice = |level: Level| Choice {
+        id: json!(level).as_str().unwrap_or_default().to_owned(),
+        label: level.label().into(),
+        args: json!({ "level": level }),
+        selected: level == now,
+        unavailable: nobody.filter(|_| level != Level::Off).map(str::to_owned),
+    };
+    Level::ALL.map(choice).into()
+}
+
 /// The commands that have the assistant review something.
 fn contribute_reviews(
     cx: &mut ActivationContext<'_>,
@@ -340,6 +411,8 @@ impl NativeProvider for Pane {
             PaneEvent::Leave(id) => comments.leave(id, cx.shell),
             PaneEvent::Discard(id) => comments.discard(id),
             PaneEvent::Resolve(id, resolved) => comments.resolve(id, *resolved),
+            PaneEvent::Seen(id) => comments.seen(vec![id.clone()]),
+            PaneEvent::Dismiss(id) => comments.dismiss(id),
             PaneEvent::Delete(id, written) => return comments.delete(id, *written, cx),
             PaneEvent::Attach(id) => return comments.attach(id, cx.shell),
             PaneEvent::Follow(link) => comments.follow_link(link, cx.shell),

@@ -84,7 +84,8 @@ fn sample() -> (TestModule, Rc<RefCell<Handles>>) {
         )?;
         let mode = SettingDefinition::new("sample.mode", Mode::Fast, "How hard to look.");
         let modes = [(Mode::Fast, "Quickly"), (Mode::Thorough, "With Care")];
-        let mode = cx.setting(mode.one_of(modes))?;
+        let former = |value: &toml::Value| value.as_bool()?.then_some(Mode::Thorough);
+        let mode = cx.setting(mode.one_of(modes).replaces("search.careful", former))?;
         let program = cx.setting(
             SettingDefinition::new("tools.program", "tool".to_owned(), "Program to start.")
                 .restart_required(),
@@ -550,6 +551,25 @@ fn a_value_written_by_the_application_applies_and_keeps_the_rest_of_the_file() {
         assert!(error.contains(reason), "{error}");
         assert_eq!(fs::read_to_string(fixture.user_file()).unwrap(), text);
     }
+}
+
+#[test]
+fn a_value_of_a_setting_that_was_replaced_counts_until_the_new_one_is_changed() {
+    let mut fixture = Fixture::start(Some("[search]\ncareful = true\n\n[sample]\nlimit = 3\n"));
+    assert_eq!(fixture.problems(), Vec::<String>::new());
+    assert_eq!(fixture.entry("sample.mode").value, "thorough".into());
+    let settings = fixture.platform.settings();
+    let shell = fixture.platform.shell_mut();
+    settings.set_user("sample.mode", &"fast", shell).unwrap();
+    assert_eq!(fixture.entry("sample.mode").value, "fast".into());
+    fixture.expect_written("[search]\n\n[sample]\nlimit = 3\nmode = \"fast\"\n");
+
+    // The new one counts if a file has both, whichever is first.
+    let both = "[sample]\nmode = \"fast\"\n\n[search]\ncareful = true\n";
+    assert_eq!(
+        Fixture::start(Some(both)).entry("sample.mode").value,
+        "fast".into()
+    );
 }
 
 #[test]

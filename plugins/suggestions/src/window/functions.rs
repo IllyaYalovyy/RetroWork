@@ -6,7 +6,7 @@ use std::{
 };
 
 use ra_ap_syntax::{
-    AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, WalkEvent,
+    AstNode, Edition, NodeOrToken, SourceFile, SyntaxKind, SyntaxNode, SyntaxToken,
     ast::{self, HasName},
 };
 
@@ -24,7 +24,7 @@ pub(crate) struct Function {
     pub(crate) range: Range<usize>,
     /// The byte at which its name starts.
     pub(crate) start: usize,
-    /// Of its code. Comments and the layout make no difference.
+    /// Of its code and its comments. The layout makes no difference.
     pub(crate) digest: u64,
     /// How many words its body has.
     pub(crate) size: usize,
@@ -38,6 +38,12 @@ impl Function {
     /// Whether the caret at the byte `offset` is in it.
     pub(crate) fn has(&self, offset: usize) -> bool {
         (self.range.start..=self.range.end).contains(&offset)
+    }
+
+    /// Where it is in another `text` of its file, if it reads the same there.
+    pub(crate) fn find_in(&self, text: &str) -> Option<Self> {
+        let is_it = |it: &Self| it.key == self.key && it.digest == self.digest;
+        functions(text).0.into_iter().find(is_it)
     }
 }
 
@@ -69,7 +75,9 @@ fn read(function: &ast::Fn, key: Key, is_test: bool, errors: &[Range<usize>]) ->
     Some(Function {
         key,
         digest: digest(function.syntax()),
-        size: words(body.syntax()).count(),
+        size: (words(body.syntax()))
+            .filter(|word| !word.kind().is_trivia())
+            .count(),
         is_test,
         is_unfinished,
         name,
@@ -84,33 +92,21 @@ fn is_todo(node: &SyntaxNode) -> bool {
         .is_some_and(|name| UNFINISHED.contains(&name.text()))
 }
 
-/// The words and signs in `node`, without comments.
-fn words(node: &SyntaxNode) -> impl Iterator<Item = String> {
-    let mut events = node.preorder_with_tokens();
-    std::iter::from_fn(move || {
-        loop {
-            match events.next()? {
-                WalkEvent::Enter(NodeOrToken::Node(node))
-                    if node.kind() == SyntaxKind::DOC_COMMENT =>
-                {
-                    events.skip_subtree();
-                }
-                WalkEvent::Enter(NodeOrToken::Token(token)) if !token.kind().is_trivia() => {
-                    return Some(token.text().to_owned());
-                }
-                _ => {}
-            }
-        }
-    })
+/// The words, signs and comments in `node`.
+fn words(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken> {
+    (node.descendants_with_tokens())
+        .filter_map(NodeOrToken::into_token)
+        .filter(|token| token.kind() != SyntaxKind::WHITESPACE)
 }
 
-/// A number for the code in `node`. A comma before a closing bracket belongs to
+/// A number for the code and the comments in `node`. A comma before a closing bracket belongs to
 /// the layout.
 fn digest(node: &SyntaxNode) -> u64 {
     let mut hasher = DefaultHasher::new();
     let mut has_comma = false;
     for word in words(node) {
-        if std::mem::take(&mut has_comma) && !matches!(&*word, ")" | "]" | "}" | ">") {
+        let word = word.text().trim();
+        if std::mem::take(&mut has_comma) && !matches!(word, ")" | "]" | "}" | ">") {
             ",".hash(&mut hasher);
         }
         if word == "," {
@@ -173,11 +169,11 @@ struct S;
     }
 
     #[test]
-    fn only_code_makes_a_difference() {
+    fn the_layout_makes_no_difference() {
         let digest = |text: &str| functions(text).0[0].digest;
         let code = "fn half(n: u32) -> u32 { call(n, 2) }";
         for same in [
-            "/// Rounds down.\nfn half(n: u32) -> u32 {\n    // Why.\n    call(n, 2)\n}",
+            "fn half(n: u32) -> u32 {\n    call(n, 2)\n}",
             "fn half(\n    n: u32,\n) -> u32 {\n    call(\n        n,\n        2,\n    )\n}",
         ] {
             assert_eq!(digest(same), digest(code), "{same}");
@@ -185,6 +181,8 @@ struct S;
         for other in [
             "fn half(n: u32) -> u32 { call(n, 3) }",
             "fn half(n: u32) -> u32 { call(n 2) }",
+            "/// Rounds down.\nfn half(n: u32) -> u32 { call(n, 2) }",
+            "fn half(n: u32) -> u32 { /* Why. */ call(n, 2) }",
             "#[inline]\nfn half(n: u32) -> u32 { call(n, 2) }",
         ] {
             assert_ne!(digest(other), digest(code), "{other}");

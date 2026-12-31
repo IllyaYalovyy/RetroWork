@@ -71,6 +71,8 @@ pub struct Remark {
     pub critical: bool,
     /// What it is about, if the program said so.
     pub topic: Option<Topic>,
+    /// Whether nobody asked for it.
+    pub unasked: bool,
 }
 
 impl Remark {
@@ -111,6 +113,15 @@ pub struct Thread {
     /// What the remark of a program is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic: Option<Topic>,
+    /// Whether a program made it by itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unasked: bool,
+    /// Whether the user has not looked at it, if a program made it by itself.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unread: bool,
+    /// When the user dismissed it, because they do not want to be told this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed: Option<DateTime<Utc>>,
     /// The comment and the replies to it, the oldest first.
     pub entries: Vec<Entry>,
 }
@@ -131,6 +142,9 @@ impl Thread {
             resolved: false,
             critical: false,
             topic: None,
+            unasked: false,
+            unread: false,
+            dismissed: None,
             entries: Vec::new(),
         }
     }
@@ -163,7 +177,12 @@ pub(crate) enum Change {
     },
     /// Takes away the entry written at a time.
     Remove(DateTime<Utc>),
+    /// Settles the thread, or takes it up again.
     Resolve(bool),
+    /// The user has looked at it.
+    Read,
+    /// The user does not want to be told this, since now.
+    Dismiss(DateTime<Utc>),
     /// The lines are now these.
     Lines(Anchor),
     /// The lines were deleted; this is how they were.
@@ -187,7 +206,16 @@ impl Change {
                 }
             }
             Self::Remove(written) => thread.entries.retain(|entry| entry.written != *written),
-            Self::Resolve(resolved) => thread.resolved = *resolved,
+            Self::Resolve(resolved) => {
+                thread.resolved = *resolved;
+                thread.dismissed = thread.dismissed.filter(|_| *resolved);
+            }
+            Self::Read => thread.unread = false,
+            Self::Dismiss(when) => {
+                thread.resolved = true;
+                thread.unread = false;
+                thread.dismissed = Some(*when);
+            }
             Self::Lines(lines) | Self::Delete(lines) => {
                 let before = std::mem::replace(&mut thread.lines, lines.clone());
                 let original = thread.original.take().unwrap_or(before.code);
@@ -264,6 +292,20 @@ mod tests {
         let before = thread.clone();
         rewrite.apply(&mut thread);
         assert_eq!(thread, before);
+    }
+
+    #[test]
+    fn a_dismissed_thread_is_settled_until_it_is_taken_up_again() {
+        let mut thread = Thread::new("src/lib.rs".into(), lines(4, "let a = 1;"));
+        (thread.unasked, thread.unread) = (true, true);
+        Change::Dismiss(at(1)).apply(&mut thread);
+        assert!(thread.resolved && !thread.unread);
+        assert_eq!(thread.dismissed, Some(at(1)));
+        Change::Resolve(false).apply(&mut thread);
+        assert!(!thread.resolved && thread.dismissed.is_none());
+        thread.unread = true;
+        Change::Read.apply(&mut thread);
+        assert!(!thread.unread && !thread.resolved);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     FocusTarget, MenuId, Reveal, Severity, Shell, StatusAction, StatusLabel, StatusPart,
     StatusProgress, TextLine, TextLog, TextModel, TextPoint, Tone, UnseenLine, ViewContent,
-    ViewEvent, ViewId, ViewLocation, ViewProvider, settings,
+    ViewEvent, ViewId, ViewLocation, ViewProvider, counted, settings,
 };
 
 use super::{Assistant, listener::Asked};
@@ -28,7 +28,8 @@ pub const COMMAND_SHOW_REQUESTS: &str = "assistant.show-requests";
 pub const COMMAND_STOP: &str = "assistant.stop";
 /// Opens the settings of the assistant (the menu of the icon).
 pub const COMMAND_SHOW_SETTINGS: &str = "assistant.show-settings";
-const MENU: &str = "assistant.menu";
+/// The menu of the icon in the status bar.
+pub const MENU_ASSISTANT: &str = "assistant.menu";
 
 /// How many requests are kept.
 const MAX_REQUESTS: usize = 200;
@@ -53,6 +54,8 @@ struct State {
     wanted: Option<u64>,
     /// How often they wanted to see one.
     looks: u64,
+    /// How many comments that the assistant made by itself the user has not read.
+    unread: usize,
 }
 
 /// A failure that the user has not seen.
@@ -189,6 +192,7 @@ impl Default for Records {
             failures: Vec::new(),
             wanted: None,
             looks: 0,
+            unread: 0,
         }))
     }
 }
@@ -239,6 +243,10 @@ impl Records {
         running.filter_map(|it| it.asked.upgrade()).collect()
     }
 
+    pub(super) fn show_unread(&self, comments: usize) {
+        self.0.borrow_mut().unread = comments;
+    }
+
     /// The icon in the status bar. There is none while nobody answers.
     fn label(&self, assistant: &Assistant) -> Option<StatusLabel> {
         let state = self.0.borrow();
@@ -253,6 +261,14 @@ impl Records {
                 details.push(format!("Failed before that: {}", others.len()));
             }
         }
+        let unread = match state.unread {
+            0 => String::new(),
+            count => {
+                let news = format!("{} in Comments", counted(count, "unread comment"));
+                details.push(news);
+                count.to_string()
+            }
+        };
         let mut label = StatusLabel::new(match (is_working, state.failures.last()) {
             (true, _) => "The assistant is working",
             (false, Some(_)) => "The assistant gave no answer",
@@ -266,7 +282,7 @@ impl Records {
         }
         details.push("Click to read the requests. A right-click opens the menu.".into());
         label.detail = Some(details.join("\n"));
-        label.parts = vec![StatusPart::icon("sparkles", "", Tone::Normal)];
+        label.parts = vec![StatusPart::icon("sparkles", unread, Tone::Normal)];
         label.progress = is_working.then_some(StatusProgress::Unknown);
         label.severity = (!state.failures.is_empty()).then_some(Severity::Error);
         Some(label)
@@ -346,7 +362,7 @@ pub(super) fn contribute(
         Ok(())
     })?;
 
-    let menu = MenuId::literal(MENU);
+    let menu = MenuId::literal(MENU_ASSISTANT);
     cx.popup_menu(menu.clone(), "Assistant")?;
     cx.menu_item(menu.clone(), "stop", "Stop", stop, None, 0)?;
     cx.menu_item(

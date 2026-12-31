@@ -1,6 +1,7 @@
 //! The comments of the open repositories, and what can be done with them.
 
 mod reviews;
+mod unasked;
 
 use std::{
     cell::RefCell,
@@ -19,14 +20,16 @@ use retrowork_host::{
     work::{Never, Told, Work},
 };
 use retrowork_platform::{
-    ActivationContext, CommandContext, CommandError, CommandId, DesktopRequest, DocumentId,
-    DocumentObserver, EditorText, FileCount, FocusTarget, GutterClick, SessionState, Shell,
-    TextPoint, Tone, ViewId, counted,
+    ActivationContext, ActivationError, CommandContext, CommandError, CommandId, DesktopRequest,
+    DocumentId, DocumentObserver, EditorText, FileCount, FocusTarget, GutterClick, SessionState,
+    Shell, TextPoint, Tone, ViewId, counted,
     host::{Host, Running},
     places::FindNamedFiles,
     review::ReviewFile,
+    settings::{Setting, Settings},
 };
 use retrowork_projects::ProjectWorkspace;
+use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Url;
@@ -40,6 +43,7 @@ use crate::{
     pane::{Asked, Card, Draft, FileCards, Lines, PaneModel, Scope, lines, name},
     store::Home,
     thread::{Author, Change, Entry, Remark, Thread, ThreadId},
+    topic::Level,
     window::{
         aim::Choices,
         ask,
@@ -56,6 +60,7 @@ const NO_ASSISTANT: &str = "Choose an assistant in the settings first";
 const ASKED: &str = "The assistant works on that already";
 
 use reviews::{Choice, Review};
+pub use unasked::Unasked;
 
 /// Service: the comments of the open repositories.
 pub struct Comments {
@@ -67,6 +72,9 @@ pub struct Comments {
     host: Host,
     /// The computer of the user, who keeps the threads there.
     own_host: Host,
+    settings: Rc<Settings>,
+    /// How far down the list of topics the assistant comments by itself.
+    level: Setting<Level>,
     state: RefCell<State>,
 }
 
@@ -98,6 +106,8 @@ struct State {
     choice: Choice,
     /// What reviews look for.
     choices: Choices,
+    /// Why the assistant does not comment by itself, if it should.
+    notice: Option<String>,
     /// How many questions there were.
     asked: u64,
     /// Drafts of the last session whose threads were not read yet.
@@ -395,16 +405,18 @@ impl Comments {
         workspace: Rc<ProjectWorkspace>,
         assistant: Rc<Assistant>,
         folder: Option<PathBuf>,
-        cx: &ActivationContext<'_>,
-    ) -> Self {
-        Self {
+        cx: &mut ActivationContext<'_>,
+    ) -> Result<Self, ActivationError> {
+        Ok(Self {
+            level: unasked::setting(cx)?,
+            settings: cx.require_service()?,
             workspace,
             assistant,
             folder,
             host: cx.host(),
             own_host: cx.own_host(),
             state: RefCell::default(),
-        }
+        })
     }
 
     /// Has a request done by the work that keeps the threads. Nobody does it when they
@@ -766,6 +778,7 @@ impl Comments {
             }
             state.counts()
         };
+        self.assistant.show_unread(self.unread());
         // It is this module that runs, so there is an owner.
         let _ = cx.set_file_counts(counts);
     }
@@ -832,12 +845,13 @@ impl Comments {
         Ok(())
     }
 
-    /// Comments on `rows` of the file at `path`, which has to be open, in the
-    /// name of a program. Fails while the comments of the file are still being
-    /// read.
+    /// Comments on `rows` of the file at `path`, which has this `text` and was
+    /// open, in the name of a program. Fails while the comments of the file are
+    /// still being read.
     pub fn add_remark(
         &self,
         path: &Path,
+        text: &Rope,
         rows: Range<usize>,
         remark: Remark,
         shell: &Shell,
@@ -845,17 +859,19 @@ impl Comments {
         self.follow_documents(shell);
         let mut state = self.state.borrow_mut();
         let State {
-            documents, kept, ..
+            directories,
+            documents,
+            kept,
+            ..
         } = &mut *state;
-        let open = (documents.values_mut())
-            .find(|open| open.path == path)
-            .ok_or("The file is closed")?;
-        let file = (open.file.clone())
+        let file = (file(directories, path))
             .filter(|file| kept.contains_key(&file.home.name))
             .ok_or(LOADING)?;
-        let lines = Source::new(&open.text.to_string()).anchor(rows.clone());
+        let lines = Source::new(&text.to_string()).anchor(rows.clone());
         let id = ThreadId::unique();
-        open.places.insert(id.clone(), Place::At(rows));
+        if let Some(open) = documents.values_mut().find(|open| open.path == path) {
+            open.places.insert(id.clone(), Place::At(rows));
+        }
         self.begin(&mut state, &file.home, (id, file.path, lines), remark);
         Ok(())
     }
@@ -888,6 +904,7 @@ impl Comments {
         let mut thread = Thread::new(path, lines);
         thread.critical = remark.critical;
         thread.topic = remark.topic;
+        (thread.unasked, thread.unread) = (remark.unasked, remark.unasked);
         let kept = state.kept.entry(home.name.clone()).or_default();
         kept.threads.insert(id.clone(), thread);
         self.change(state, vec![(id, Change::Say(remark.entry(now())))]);
@@ -1236,11 +1253,19 @@ impl Comments {
         Ok(())
     }
 
-    /// Goes to the line whose mark was clicked.
+    /// Goes to the line whose mark was clicked. The user looks at the comments there.
     pub(crate) fn go_to_mark(&self, click: GutterClick, shell: &mut Shell) {
-        if let Some(open) = self.state.borrow().documents.get(&click.document) {
+        let ids = {
+            let state = self.state.borrow();
+            let Some(open) = state.documents.get(&click.document) else {
+                return;
+            };
             open_source(shell, &open.path, TextPoint::new(click.line, 1));
-        }
+            let starts = |place: &Place| place.rows().is_some_and(|it| it.start + 1 == click.line);
+            let places = open.places.iter().filter(|(_, place)| starts(place));
+            places.map(|(id, _)| id.clone()).collect()
+        };
+        self.seen(ids);
     }
 
     /// Follows a link in a comment: to a file of the repository, perhaps with
@@ -1387,6 +1412,7 @@ impl Comments {
             active,
             focus: state.focus.clone(),
             hint,
+            notice: state.notice.clone(),
             problems: kept.map_or_else(Rc::default, |kept| Rc::clone(&kept.problems)),
         }
     }
@@ -1786,6 +1812,8 @@ mod tests {
             resolved: true,
             critical: false,
             topic: None,
+            unasked: false,
+            unread: false,
             entries: vec![Said {
                 written: now(),
                 author: "You".into(),

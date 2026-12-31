@@ -181,14 +181,15 @@ to closed files, but the marks of such a file are right when it is opened.
   keyboard. It knows Rust only, and has nothing to say in the rules of a macro.
 - While a function is begun, the pane lists functions of the project that are much
   like it. Only a model can tell whether one of them does the same.
-- With an assistant, the pane also proposes fields and values, tells whether the
-  project or the standard library has a new function already, and tells what the
-  user may have overlooked in a function that they changed and left. It sends these
-  structs and functions unasked, but only while it is on screen. The user can also
-  let the assistant comment on critical mistakes by itself, and then changed
-  functions are sent with the pane closed too. A model can miss a mistake, and a
-  remark can be wrong. On a machine without a fast graphics card, a local model
-  needs minutes for a function. See
+- With an assistant, the pane also proposes fields and values, and tells whether the
+  project or the standard library has a new function already. It sends these structs
+  and signatures unasked, but only while it is on screen.
+- The user can let the assistant comment by itself on the functions that they changed,
+  saved and left, as far down the list of topics as they choose. What Clippy or the
+  compiler finds is not said. This is off at first, knows Rust in Cargo projects only, and
+  needs a project that may run its code. A model can miss a mistake, and a comment can be
+  wrong. On a machine without a fast graphics card, a local model needs minutes for a
+  function. See
   [Suggestions while writing](architecture.md#suggestions-while-writing).
 - Write Tests (Ctrl+Alt+W) has the assistant write tests for the function at the caret.
   They run before they are listed, on Linux only, where they cannot change the

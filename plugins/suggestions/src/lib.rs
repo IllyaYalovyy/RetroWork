@@ -22,16 +22,12 @@
 //! are most like it. A model tells whether one of them does the same, or one of
 //! the standard library.
 //!
-//! # What was overlooked
+//! # Comments that come by themselves
 //!
-//! The model also reads each function that the user changed, once they have left
-//! it, and tells what they may have overlooked. Its remarks are listed in the
-//! pane, without code. The user can make a comment of a remark, which then stays
-//! with the lines.
-//!
-//! If the user wants that, a remark on an extremely critical mistake becomes a
-//! comment by itself, also while the pane is hidden. The model looks for reasons
-//! why such a remark is wrong before anybody gets to see it.
+//! If the user wants that, a model reads each function that they changed, once it is
+//! saved and they have left it. What it notices goes to a second model, together with
+//! what the compiler and the linter found. What that one confirms becomes a comment,
+//! one for a function at a time. The pane has no part in this.
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
 // The window uses more of what it shares with the works.

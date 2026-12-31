@@ -129,3 +129,18 @@ fn the_user_stops_everything_at_once() {
     assert_eq!(fixture.requests().matches(" · stopped after ").count(), 2);
     drop(listeners);
 }
+
+#[test]
+fn the_icon_counts_unread_comments() {
+    let fixture = Fixture::new("provider = \"claude\"", "");
+    fixture.assistant().show_unread(2);
+    let icon = fixture.icon().unwrap();
+    assert_eq!(icon.parts[0].text, "2");
+    let detail = icon.detail.unwrap();
+    assert!(
+        detail.starts_with("2 unread comments in Comments\n"),
+        "{detail}"
+    );
+    fixture.assistant().show_unread(0);
+    assert_eq!(fixture.icon().unwrap().parts[0].text, "");
+}

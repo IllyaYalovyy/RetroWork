@@ -45,14 +45,25 @@ pub enum Model {
     Quick,
     /// A capable one, for what the user asks.
     Capable,
+    /// One that reads every function that the user changed, and tells what it notices.
+    Reading,
+    /// One that decides which of these remarks the user gets to see.
+    Confirming,
 }
 
 impl Model {
+    /// Whether it looks at the functions that the user changed.
+    fn is_for_functions(self) -> bool {
+        matches!(self, Self::Reading | Self::Confirming)
+    }
+
     /// The setting with its name.
     fn setting(self) -> &'static str {
         match self {
             Self::Quick => "assistant.quick-model",
             Self::Capable => "assistant.model",
+            Self::Reading => "assistant.reading-model",
+            Self::Confirming => "assistant.confirming-model",
         }
     }
 }

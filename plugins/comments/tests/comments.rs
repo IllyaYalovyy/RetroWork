@@ -12,8 +12,8 @@ use std::{
 use retrowork_assistant::{Assistant, AssistantModule};
 use retrowork_comments::{
     COMMAND_ADD, COMMAND_ASK, COMMAND_COPY, COMMAND_NEXT, COMMAND_PREVIOUS, COMMAND_RESOLVE,
-    COMMAND_REVIEW, COMMAND_REVIEW_CODE, COMMAND_SHOW, CommentsModule, ThreadId, Topic,
-    VIEW_COMMENTS, VIEW_REVIEW,
+    COMMAND_REVIEW, COMMAND_REVIEW_CODE, COMMAND_SHOW, COMMAND_SHOW_UNREAD, COMMAND_UNASKED,
+    Comments, CommentsModule, Remark, ThreadId, Topic, VIEW_COMMENTS, VIEW_REVIEW,
     pane::{Asked, Card, Code, PaneEvent, PaneModel, Reviewed, Scope},
 };
 use retrowork_editor::{COMMAND_SAVE, DOCUMENT_SOURCE, EditorModule};
@@ -1538,4 +1538,125 @@ fn a_review_looks_for_what_the_user_chose() {
                   than 300 KB";
     assert_eq!(again(&mut platform), (result.to_owned(), false));
     assert_eq!(fixture.questions().len(), count);
+}
+
+/// What the assistant remarks on a line of `main.rs` by itself.
+fn remark(platform: &mut Platform, id: DocumentId, line: usize, text: &str) -> ThreadId {
+    let comments = platform.services().get::<Comments>().unwrap();
+    let remark = Remark {
+        by: "Claude (sonnet)".into(),
+        text: text.into(),
+        critical: false,
+        topic: Some(Topic::Idiom),
+        unasked: true,
+    };
+    let session = session(platform, id);
+    let (path, code) = (session.path(), session.text());
+    let shell = platform.shell();
+    (comments.add_remark(&path, &code, line - 1..line, remark, shell)).unwrap();
+    platform.pump();
+    let is_it = |card: &Card| card.entries[0].text == text;
+    let card = cards(platform).into_iter().find(is_it).unwrap();
+    assert!(card.unasked && card.unread);
+    card.id
+}
+
+#[test]
+fn what_the_assistant_says_unasked_is_unread_until_it_was_seen() {
+    let fixture = Fixture::new();
+    let mut platform = fixture.platform();
+    let id = open(&mut platform, &fixture.main());
+    assert!(execute(&mut platform, COMMAND_SHOW_UNREAD).is_err());
+    let first = remark(&mut platform, id, 2, "Shorter.");
+    let second = remark(&mut platform, id, 7, "Longer.");
+    let comments = platform.services().get::<Comments>().unwrap();
+    assert_eq!(comments.unread(), 2);
+    execute(&mut platform, COMMAND_SHOW_UNREAD).unwrap();
+    assert!(platform.shell().is_view_shown(VIEW_COMMENTS));
+    assert_eq!(pane(&platform).scope, Scope::All);
+    // To see it twice changes nothing.
+    send(&mut platform, PaneEvent::Seen(first.clone()));
+    send(&mut platform, PaneEvent::Seen(first.clone()));
+    assert_eq!(comments.unread(), 1);
+    send(&mut platform, PaneEvent::Dismiss(first));
+    let path = fixture.main();
+    assert_eq!(comments.dismissed(&path), ["Shorter."]);
+    assert!(comments.is_dismissed(&path, 1, Topic::Idiom));
+    assert!(!comments.is_dismissed(&path, 1, Topic::Naming));
+    assert!(!comments.is_dismissed(&path, 6, Topic::Idiom));
+    drop(comments);
+    end(platform);
+
+    // All of that is known after a restart.
+    let mut platform = fixture.platform();
+    open(&mut platform, &path);
+    let comments = platform.services().get::<Comments>().unwrap();
+    settle(&mut platform, "the comments are found", |_| {
+        comments.unasked_on(&path).len() == 1 && comments.is_dismissed(&path, 1, Topic::Idiom)
+    });
+    assert_eq!(
+        (comments.unread(), &comments.unasked_on(&path)[0].id),
+        (1, &second)
+    );
+    assert_eq!(comments.dismissed(&path), ["Shorter."]);
+    // Taken up again, it is a comment like others.
+    let again = cards_with_resolved(&mut platform).remove(0);
+    send(&mut platform, PaneEvent::Resolve(again.id, false));
+    assert!(comments.dismissed(&path).is_empty());
+    comments.outdate(&second);
+    platform.pump();
+    assert_eq!(comments.unread(), 0);
+    let kept = fixture.threads();
+    assert_eq!(kept.len(), 2);
+}
+
+/// All cards, also those of settled comments.
+fn cards_with_resolved(platform: &mut Platform) -> Vec<Card> {
+    send(platform, PaneEvent::ShowResolved(true));
+    cards(platform)
+}
+
+#[test]
+fn one_choice_says_how_far_down_the_list_the_assistant_comments() {
+    let fixture = Fixture::new();
+    let choose = CommandId::literal(COMMAND_UNASKED);
+    let level = |platform: &Platform| {
+        let choices = platform.command_choices(&choose).unwrap();
+        let selected = choices.into_iter().find(|choice| choice.selected).unwrap();
+        (selected.id, selected.unavailable)
+    };
+    let mut platform = fixture.platform();
+    assert_eq!(level(&platform), ("off".into(), None));
+    assert_eq!(
+        platform.command_description(&choose).unwrap(),
+        "Unasked comments: off"
+    );
+    let args = serde_json::json!({ "level": "idiom" });
+    platform.execute(&choose, Some(&args)).unwrap();
+    settle(&mut platform, "the setting is read", |platform| {
+        level(platform).0 == "idiom"
+    });
+    // Nobody is there to comment.
+    let reason = Some("Choose an assistant in the settings first".to_owned());
+    assert_eq!(level(&platform).1, reason);
+    let words = platform.command_description(&choose).unwrap();
+    assert_eq!(words, "Unasked comments: up to idiom");
+    let wrong = serde_json::json!({ "level": "all" });
+    assert!(platform.execute(&choose, Some(&wrong)).is_err());
+    end(platform);
+
+    // Whoever had comments on critical mistakes keeps them.
+    let former = "[suggestions]\ncritical-comments = true\n";
+    fs::write(fixture.settings(), former).unwrap();
+    let mut platform = fixture.platform();
+    assert_eq!(level(&platform).0, "critical-mistakes");
+    let args = serde_json::json!({ "level": "off" });
+    platform.execute(&choose, Some(&args)).unwrap();
+    settle(&mut platform, "the setting is read", |platform| {
+        level(platform).0 == "off"
+    });
+    settle(&mut platform, "the former setting is gone", |_| {
+        let settings = fs::read_to_string(fixture.settings()).unwrap();
+        !settings.contains("critical-comments") && settings.contains("\"off\"")
+    });
 }

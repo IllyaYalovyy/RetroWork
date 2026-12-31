@@ -518,15 +518,49 @@ them, and *Review from Scratch* reviews again as if there were none.
 
 Remarks on critical mistakes, which destroy data, open a security hole or make the
 program crash in ordinary use, are red in the editor. In All Files they come
-first. With Code > Let Assistant Comment on Critical Mistakes, the assistant also
-makes such remarks unasked on the functions that you change.
+first.
+
+### Comments that come by themselves
+
+The assistant can also comment on the functions that you change, without being asked.
+The button *Unasked comments* at the top of Comments says how far down the topics it
+goes. Each step contains those before it: *Off*, *Critical mistakes*, *All mistakes*, and
+then *Up to* concurrency and performance, names and structure, idiom, or nitpicks. It is
+off until you choose something else. The setting is `unasked-comments` in `[assistant]`.
+
+After you changed a function, saved its file and left the function, Clippy looks at it and
+one model reads it. A second model gets what the first one noticed, with what the compiler
+and Clippy found, also in Clippy's groups `pedantic` and `nursery`. Only what it confirms
+and no tool has found becomes a comment. That takes from some seconds to a minute,
+depending on how long Clippy needs. A function gets one comment at a time, the most
+important one. No pane opens for it, and the keyboard stays where it is.
+
+- The comment has a mark beside its line, and the number at the icon of the assistant in
+  the status bar tells how many you have not read. A comment is read when it was in view
+  in Comments, or when you clicked its mark. *Show Unread Comments* in the menu of the
+  icon leads to them. While five are unread, the assistant reads no more functions.
+- *Dismiss* puts a comment away, and nothing of its topic is said about that line again.
+  The ten that you dismissed last show the second model what you do not want.
+- When you change the lines and the comment does not hold any more, it is resolved, and
+  says so.
+
+This needs a Cargo project that may run its code, because Clippy does. While a package
+does not compile, its functions wait. Comments tells when the assistant cannot comment,
+and why. Code > Have Assistant Check Function has the function at the caret read at once,
+for mistakes at least, and makes comments of all that holds. Clippy looks at it first, so
+this command needs such a project, too, and a function that you have not saved yet is read
+as soon as you save it.
+
+With Claude, `haiku` reads and `sonnet` confirms at first, and `gpt-6.2-sol` does both
+with Codex. A server does both with the model in `model`. `reading-model` and
+`confirming-model` in `[assistant]` name others.
 
 ## Choose an assistant
 
 RetroWork works without a language model, and sends nothing anywhere until you
 choose one. An assistant can answer [comments](#comments-on-code), review changes
-and code, propose fields and values, tell what you may have overlooked in a
-function, and write tests. It never changes your files.
+and code, [comment by itself](#comments-that-come-by-themselves) on what you change,
+propose fields and values, and write tests. It never changes your files.
 
 Choose one with a click in the Suggestions pane (`Ctrl+Alt+I`), or in **File >
 Settings…**:
@@ -549,9 +583,12 @@ its models room for only 4096 on most machines. Start it with a larger
 read everything. If a server wants a key, `server-key` names the environment
 variable that has it. The key itself does not belong in the settings.
 
-`model` names the model for comments, reviews, tests and functions, `quick-model`
-the one for fields and values. Without them RetroWork takes one that is right for
-most, or the only one of a server. Each can be of another provider:
+`model` names the model for comments, reviews and tests, `quick-model` the one for
+fields and values, and `reading-model` and `confirming-model` the two for
+[functions that you change](#comments-that-come-by-themselves). Without them RetroWork
+takes one that is right for most, or the only one of a server. If `model` names one of a
+server, that also reads and confirms functions until you name others. Each can be of
+another provider:
 
 ```toml
 [assistant]
@@ -1621,28 +1658,17 @@ there.
 A model can do more, once you [choose an assistant](#choose-an-assistant) in the
 pane:
 
-- When you leave a Rust function that you changed, it reads that and tells what
-  you may have overlooked: a case that is not handled, an error that gets lost, a
-  mistake in the logic. A remark is one or two sentences without code. Click its
-  place to go there, choose **Make it a comment** to keep it with the lines, or
-  dismiss it. Most functions get none. This works while the pane is on screen, and
-  only for what you typed. Code > Have Assistant Check Function asks at any time.
 - When you have written the signature of a new function, it tells whether the
   project or the standard library has such a function already, and how that one
   fits. **Write it anyway** puts the answer away.
 - It proposes fields for a new struct from its name, its documentation and the
   code around it, and values that fit this code.
 
-Each question sends the function or the struct to the assistant, with the code
-around it up to 12 KB, or the signature of a new function with those of the 20
-functions that are most like it. With Claude, one about a function that you changed
-is worth about 2 cents at the public prices, and any other a tenth of a cent.
-
-Before the model calls a mistake critical, it has to try to refute that in a second
-look, for which it may read the project. With Code > Let Assistant Comment on
-Critical Mistakes, what still holds then becomes a comment without being asked,
-also while the pane is closed. Everything else stays in the pane. This is off until
-you turn it on.
+Each question sends the struct to the assistant, with the code around it up to
+12 KB, or the signature of a new function with those of the 20 functions that are most
+like it. With Claude, one is worth about a tenth of a cent at the public prices. What it
+notices about the functions that you change is said in
+[Comments](#comments-that-come-by-themselves).
 
 **Write Tests** (`Ctrl+Alt+W`, or the context menu) has
 [the assistant](#choose-an-assistant) write tests for the function at the caret.
@@ -2003,7 +2029,7 @@ UI test; [docs/quality.md](docs/quality.md) explains the gates and budgets.
 | `plugins/comments` | Bundled module: comments on lines of code, kept outside the code, how they find their lines again, and reviews by the assistant. |
 | `plugins/comments-view` | The Comments view, drawn with GPUI. |
 | `plugins/assistant` | Bundled module: answers questions about code with a language model that the user chose. |
-| `plugins/suggestions` | Bundled module: the Suggestions pane with what the code at the caret lacks and what the user may have overlooked. |
+| `plugins/suggestions` | Bundled module: the Suggestions pane with what the code at the caret lacks, and the comments that the assistant makes by itself. |
 | `plugins/terminal` | Bundled module: shells in the window, their screens and the links in their text. |
 | `plugins/terminal-view` | The Terminal view, drawn with GPUI. |
 | `plugins/test-writer` | Bundled module: tests for the function at the caret that a language model writes, and that ran before they are shown. |

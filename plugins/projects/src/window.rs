@@ -14,6 +14,7 @@ mod follow;
 mod guarded;
 mod health;
 mod launch_save;
+mod lints;
 mod module_tests;
 mod navigation;
 mod packages;
@@ -40,6 +41,7 @@ pub use file_marks::{FileMarks, gone_row};
 pub use files::{COMMAND_NEW_FILE, COMMAND_SELECT_OPENED};
 pub use follow::Follow;
 pub use health::ProjectIssue;
+pub use lints::{LintEnd, Linted, Lints};
 pub use navigation::file_kind;
 pub use problems::Reported;
 pub use project_code::RunsCode;
@@ -407,6 +409,7 @@ pub struct ProjectWorkspace {
     languages: BTreeMap<&'static str, Language>,
     references: retrowork_platform::Registry<Rc<dyn References>>,
     code: retrowork_platform::Registry<Rc<dyn RunsCode>>,
+    lints: retrowork_platform::Registry<Rc<dyn Lints>>,
     file_marks: retrowork_platform::Registry<Rc<dyn FileMarks>>,
     gaps: retrowork_platform::Registry<Rc<dyn Gaps>>,
     /// Finds out what the open question for a name still has to say.
@@ -462,6 +465,7 @@ impl ProjectWorkspace {
             languages,
             references: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             code: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
+            lints: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             file_marks: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             gaps: retrowork_platform::Registry::new(ModuleId::literal(MODULE_ID)),
             explaining: RefCell::default(),

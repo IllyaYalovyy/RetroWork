@@ -58,6 +58,9 @@ const SMALL: f32 = 12.;
 /// A longer text, in bytes, gets the whole width of a narrow pane.
 const LONG_REPORT: usize = 80;
 
+/// What the place of a comment gets at least, for text such as "Lines 120–135".
+const PLACE_WIDTH: f32 = 90.;
+
 /// Longer lines are hard to read.
 const WIDEST_CARD: f32 = 920.;
 
@@ -370,6 +373,15 @@ impl ViewRenderer for CommentsRenderer {
                     problem.clone(),
                 )))
         });
+        let notice = (model.notice.iter()).map(|notice| {
+            div()
+                .relative()
+                .px_2()
+                .text_size(px(SMALL))
+                .text_color(muted)
+                .child(notice.clone())
+                .child(observer.observe(Control::new("notice", Role::Text, notice.clone())))
+        });
         let content = if cards.rows.is_empty() {
             div()
                 .relative()
@@ -406,6 +418,7 @@ impl ViewRenderer for CommentsRenderer {
             .text_size(px(TEXT))
             .child(bar)
             .children(review)
+            .children(notice)
             .children(problems)
             .child(div().flex_1().min_h_0().child(content))
             .into_any_element()
@@ -439,6 +452,13 @@ fn approach(
             }
         });
     }
+}
+
+/// Whether what is drawn at `bounds` is on the screen from its top, and as much of it as
+/// `view` has room for.
+fn is_in_view(bounds: Bounds<Pixels>, view: Bounds<Pixels>) -> bool {
+    let height = bounds.size.height.min(view.size.height);
+    height > px(0.) && view.top() <= bounds.top() && bounds.top() + height <= view.bottom()
 }
 
 /// Has the list show what is drawn at `bounds` in it. If the list is too low
@@ -624,6 +644,9 @@ impl Cards {
             });
         let (wanted, id) = (Rc::clone(&self.wanted), card.id.clone());
         let guard = self.guard.clone();
+        let unread = card
+            .unread
+            .then(|| (Arc::clone(&self.ask), card.id.clone()));
         div()
             .relative()
             .max_w(px(WIDEST_CARD))
@@ -645,8 +668,17 @@ impl Cards {
                 self.asked(&format!("row.{index}.asked"), asked, (again, stop), cx)
             }))
             .children(reply)
-            .on_prepaint(move |bounds, window, _| {
+            .on_prepaint(move |bounds, window, cx| {
                 let _ = guard.call(|| {
+                    let view = window.content_mask().bounds;
+                    if let Some((ask, id)) = &unread
+                        && is_in_view(bounds, view)
+                    {
+                        let (ask, id) = (Arc::clone(ask), id.clone());
+                        window.defer(cx, move |window, cx| {
+                            ask.send_from(window, cx, |_| Some(PaneEvent::Seen(id)));
+                        });
+                    }
                     // The text field had its turn. If it is still wanted, there is
                     // none.
                     let part = (wanted.borrow_mut()).take_if(|part| *part.card() == id);
@@ -672,7 +704,7 @@ impl Cards {
             .relative()
             .flex()
             .flex_1()
-            .min_w_0()
+            .min_w(px(PLACE_WIDTH))
             .gap_2()
             .items_center()
             .cursor_pointer()
@@ -751,16 +783,21 @@ impl Cards {
                 PaneEvent::Resolve(card.id.clone(), !card.resolved),
             )
         });
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(place)
+        let rest = (div().flex().flex_none().items_center().gap_1())
             .children(tags)
             .children(attach)
             .children(ask)
             .children(reply)
-            .children(resolve)
+            .children(resolve);
+        // Beside many tags there is no room for the place, so they go below it.
+        (div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap_1())
+        .child(place)
+        .child(rest)
     }
 
     /// What the assistant does about a question, or how that ended, with buttons
@@ -857,12 +894,22 @@ impl Cards {
                 PaneEvent::Rewrite(card.id.clone(), said.written),
             )
         });
-        let delete = self.icon(
-            format!("{id}.delete"),
-            IconName::Trash,
-            "Delete".into(),
-            PaneEvent::Delete(card.id.clone(), said.written),
-        );
+        // Deleted, it would be forgotten and could be made again.
+        let delete = if n == 0 && card.unasked && !card.resolved {
+            self.icon(
+                format!("{id}.dismiss"),
+                IconName::X,
+                "Dismiss: do not tell me this again".into(),
+                PaneEvent::Dismiss(card.id.clone()),
+            )
+        } else {
+            self.icon(
+                format!("{id}.delete"),
+                IconName::Trash,
+                "Delete".into(),
+                PaneEvent::Delete(card.id.clone(), said.written),
+            )
+        };
         let by = div()
             .flex()
             .items_center()

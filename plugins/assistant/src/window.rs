@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use records::{Records, Request};
 
 pub use listener::Listener;
-pub use records::{COMMAND_SHOW_REQUESTS, COMMAND_SHOW_SETTINGS, COMMAND_STOP, VIEW_REQUESTS};
+pub use records::{
+    COMMAND_SHOW_REQUESTS, COMMAND_SHOW_SETTINGS, COMMAND_STOP, MENU_ASSISTANT, VIEW_REQUESTS,
+};
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.assistant";
@@ -63,10 +65,10 @@ impl Provider {
     /// models of a server.
     fn usual(self, model: Model) -> &'static str {
         match (self, model) {
-            (Self::Claude, Model::Quick) => "haiku",
-            (Self::Claude, Model::Capable) => "sonnet",
+            (Self::Claude, Model::Quick | Model::Reading) => "haiku",
+            (Self::Claude, Model::Capable | Model::Confirming) => "sonnet",
             (Self::Codex, Model::Quick) => "gpt-6-luna",
-            (Self::Codex, Model::Capable) => "gpt-6.2-sol",
+            (Self::Codex, _) => "gpt-6.2-sol",
             (Self::None | Self::Server, _) => "",
         }
     }
@@ -77,6 +79,8 @@ pub struct Assistant {
     provider: Setting<Provider>,
     quick: Setting<String>,
     capable: Setting<String>,
+    reading: Setting<String>,
+    confirming: Setting<String>,
     claude: Setting<String>,
     codex: Setting<String>,
     server: Setting<String>,
@@ -90,22 +94,38 @@ pub struct Assistant {
 impl Assistant {
     /// Who answers with this model and what they call it, as the settings say.
     fn choice(&self, model: Model) -> (Provider, String) {
-        let provider = self.provider.get();
         let name = match model {
             Model::Quick => self.quick.get(),
             Model::Capable => self.capable.get(),
+            Model::Reading => self.reading.get(),
+            Model::Confirming => self.confirming.get(),
         };
+        let (provider, name) = if name.is_empty() && model.is_for_functions() {
+            // Whoever answers the user gets their functions, too. Only the user knows which
+            // model of a server is right.
+            let (provider, name) = self.named(&self.capable.get());
+            let is_server = provider == Provider::Server;
+            (provider, if is_server { name } else { String::new() })
+        } else {
+            self.named(&name)
+        };
+        let name = if name.is_empty() {
+            provider.usual(model).to_owned()
+        } else {
+            name
+        };
+        (provider, name)
+    }
+
+    /// The provider and the model that a setting names. Both can be left out.
+    fn named(&self, name: &str) -> (Provider, String) {
+        let provider = self.provider.get();
         // The names of some models have a colon, too.
         let other = (name.split_once(':'))
             .and_then(|(provider, name)| Some((Provider::named(provider)?, name)));
         let (provider, name) = match other {
             Some(other) if provider != Provider::None => other,
-            _ => (provider, &*name),
-        };
-        let name = if name.is_empty() {
-            provider.usual(model)
-        } else {
-            name
+            _ => (provider, name),
         };
         (provider, name.to_owned())
     }
@@ -156,6 +176,12 @@ impl Assistant {
             )));
         }
         Some(self.settings.set_user(PROVIDER, &provider, shell))
+    }
+
+    /// Shows beside the icon in the status bar how many comments that the assistant made by
+    /// itself the user has not read.
+    pub fn show_unread(&self, comments: usize) {
+        self.records.show_unread(comments);
     }
 
     /// Whether a question may tell what is in the file at `path`, or why not:
@@ -230,10 +256,11 @@ impl Module for AssistantModule {
                 PROVIDER,
                 Provider::None,
                 "Who answers questions about your code. That sends code there: what you ask about \
-                 and, for that, other files of the project; also the structs that you pause in and \
-                 the functions that you change while the Suggestions pane is open. Claude and \
-                 Codex answer through their programs and your login there. A server can be a \
-                 program on your machine, such as Ollama; then the code stays there.",
+                 and, for that, other files of the project; also the structs that you pause in \
+                 while the Suggestions pane is open, and the functions that you change if it may \
+                 comment by itself. Claude and Codex answer through their programs and your login \
+                 there. A server can be a program on your machine, such as Ollama; then the code \
+                 stays there.",
             )
             .one_of([
                 (Provider::None, "Nobody"),
@@ -249,9 +276,23 @@ impl Module for AssistantModule {
         let capable = cx.setting(text(
             Model::Capable.setting(),
             "",
-            "The model that answers what you ask and reads the functions that you change. Empty \
-             stands for sonnet of Claude, gpt-6.2-sol of Codex, or the only model of the server. \
-             A model of another provider has that in front, such as codex:gpt-6.3-astra.",
+            "The model that answers what you ask. Empty stands for sonnet of Claude, gpt-6.2-sol \
+             of Codex, or the only model of the server. A model of another provider has that in \
+             front, such as codex:gpt-6.3-astra.",
+        ))?;
+        let reading = cx.setting(text(
+            Model::Reading.setting(),
+            "",
+            "The model that reads each function that you changed, if the assistant may comment by \
+             itself. Empty stands for haiku of Claude, gpt-6.2-sol of Codex, or for a server the \
+             one in assistant.model. A model of another provider has that in front.",
+        ))?;
+        let confirming = cx.setting(text(
+            Model::Confirming.setting(),
+            "",
+            "The model that decides which of these remarks become comments. It is asked only if \
+             there are any. Empty stands for sonnet of Claude, gpt-6.2-sol of Codex, or for a \
+             server the one in assistant.model. A model of another provider has that in front.",
         ))?;
         let quick = cx.setting(text(
             Model::Quick.setting(),
@@ -304,6 +345,8 @@ impl Module for AssistantModule {
             provider,
             quick,
             capable,
+            reading,
+            confirming,
             claude,
             codex,
             server,

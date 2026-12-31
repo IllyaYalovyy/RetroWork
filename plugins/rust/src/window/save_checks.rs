@@ -1,28 +1,29 @@
 //! Checks projects with Cargo when they open and after a save: one at a time, with at most
-//! one waiting request for each workspace.
+//! one waiting request for each workspace. Between them it has Clippy look at packages for
+//! modules that want to know all that it can find.
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
-use retrowork_cargo::{CheckTool, Toolchain};
+use retrowork_cargo::{CheckTool, Toolchain, plan_lints};
 use retrowork_host::{Stop, work::Told};
 use retrowork_platform::{
     CommandContext, Document, Shell, Tone,
     host::{Host, Running},
 };
 use retrowork_projects::{
-    BuildConfiguration, CompilerInputs, Diagnostic, Project, ProjectWorkspace, VerificationOutcome,
-    VerificationRun,
+    BuildConfiguration, CompilerInputs, Diagnostic, LintEnd, Linted, Lints, Project,
+    ProjectWorkspace, Unit, VerificationOutcome, VerificationRun,
 };
 
 use crate::{
-    check::{CheckProject, Checked, Said, failure},
-    window::policy::Policy,
+    check::{CheckProject, Checked, LintPackage, Said, failure},
+    window::policy::{Check as Checks, Policy},
 };
 
 #[derive(Clone, PartialEq)]
@@ -83,8 +84,30 @@ impl Check {
     }
 }
 
+/// A package that Clippy is to look at for a module.
+struct Lint {
+    project: Arc<Project>,
+    unit: Unit,
+    file: PathBuf,
+    /// Belongs to the module that asked.
+    host: Host,
+    then: LintEnd,
+}
+
+/// Clippy looks at a package.
+struct Linting {
+    lint: Lint,
+    /// Whether a check goes first. Then this starts again after it. What Cargo has done of
+    /// it by then stays.
+    is_put_off: bool,
+    work: Running<Stop>,
+}
+
 #[derive(Default)]
 struct State {
+    /// Where Clippy is to look when no check runs or waits.
+    lints: VecDeque<Lint>,
+    linting: Option<Linting>,
     running: Option<Check>,
     pending: BTreeMap<PathBuf, Request>,
     /// Cargo has exited, but a later save might invalidate its result.
@@ -111,18 +134,20 @@ impl State {
 
 /// Owns these checks until completion, cancellation, or module shutdown.
 pub(crate) struct SaveChecks {
+    this: Weak<Self>,
     workspace: Rc<ProjectWorkspace>,
     host: Host,
     state: RefCell<State>,
 }
 
 impl SaveChecks {
-    pub(crate) fn new(workspace: Rc<ProjectWorkspace>, host: Host) -> Self {
-        Self {
+    pub(crate) fn new(workspace: Rc<ProjectWorkspace>, host: Host) -> Rc<Self> {
+        Rc::new_cyclic(|this| Self {
+            this: this.clone(),
             workspace,
             host,
             state: RefCell::default(),
-        }
+        })
     }
 
     /// Discards requests and results whose settings or open project changed, and checks the
@@ -187,9 +212,7 @@ impl SaveChecks {
         };
         let check = CheckProject {
             tool: settings.tool,
-            toolchain: (self.workspace)
-                .with_project_facts(root, Toolchain::from_facts)
-                .flatten(),
+            toolchain: self.toolchain(root),
             build: settings.build.clone(),
             project: Arc::clone(&project),
         };
@@ -253,19 +276,84 @@ impl SaveChecks {
     fn start_next(&self, shell: &Shell) {
         let front = (shell.active_document())
             .and_then(Document::backing_file)
-            .and_then(|file| self.workspace.root_of(file))
-            .or_else(|| Some(self.workspace.project()?.root.clone()));
+            .and_then(|file| self.workspace.root_of(file));
+        self.start_waiting(front);
+    }
+
+    /// Does the same with the project at `front` as the one of the file in front.
+    fn start_waiting(&self, front: Option<PathBuf>) {
+        let front = front.or_else(|| Some(self.workspace.project()?.root.clone()));
+        {
+            let state = &mut *self.state.borrow_mut();
+            if let Some(linting) = &mut state.linting {
+                if !linting.is_put_off && !state.pending.is_empty() {
+                    linting.is_put_off = true;
+                    let _ = linting.work.send(Stop);
+                }
+                return;
+            }
+        }
         while self.state.borrow().running.is_none() {
             let next = {
                 let pending = &mut self.state.borrow_mut().pending;
                 (front.as_ref().and_then(|root| pending.remove(root)))
                     .or_else(|| Some(pending.pop_first()?.1))
             };
-            let Some(request) = next else { break };
+            let Some(request) = next else {
+                return self.lint_next();
+            };
             if request.still_enabled(&self.workspace) {
                 self.start(request);
             }
         }
+    }
+
+    /// Has Clippy look at the next package that a module wants to know about.
+    fn lint_next(&self) {
+        let next = self.state.borrow_mut().lints.pop_front();
+        let Some(lint) = next else { return };
+        let root = &lint.project.root;
+        let work = LintPackage {
+            unit: lint.unit.clone(),
+            toolchain: self.toolchain(root),
+            build: self.workspace.build_configuration_for_root(root),
+            file: lint.file.clone().into(),
+            project: Arc::clone(&lint.project),
+        };
+        let checks = self.this.clone();
+        let work = lint.host.start(work, move |told, cx| {
+            if let (Told::Ended(linted), Some(checks)) = (told, checks.upgrade()) {
+                checks.linted(linted, cx);
+            }
+        });
+        self.state.borrow_mut().linting = Some(Linting {
+            lint,
+            is_put_off: false,
+            work,
+        });
+    }
+
+    /// Hands on what Clippy has found, and starts what comes next.
+    fn linted(&self, linted: Linted, cx: &mut CommandContext<'_>) {
+        let linting = self.state.borrow_mut().linting.take();
+        let Some(Linting {
+            lint, is_put_off, ..
+        }) = linting
+        else {
+            return;
+        };
+        if is_put_off {
+            self.state.borrow_mut().lints.push_front(lint);
+        } else {
+            (lint.then)(linted, cx);
+        }
+        self.start_next(cx.shell);
+    }
+
+    fn toolchain(&self, root: &Path) -> Option<Toolchain> {
+        (self.workspace)
+            .with_project_facts(root, Toolchain::from_facts)
+            .flatten()
     }
 
     /// Tells that Cargo could not be started.
@@ -369,5 +457,53 @@ impl SaveChecks {
             .set_background_problems(root, source, problems);
         (self.state.borrow_mut().published).insert(root.clone(), request.settings.clone());
         shell.trace_mut().record("rust.check.published", source);
+    }
+}
+
+/// The package that `file` belongs to.
+fn unit_of<'a>(project: &'a Project, file: &Path) -> Result<&'a Unit, String> {
+    let folder = |unit: &'a Unit| unit.manifest.parent().filter(|it| file.starts_with(it));
+    (project.units.iter())
+        .filter(|_| project.provider == "cargo")
+        .filter_map(|unit| Some((folder(unit)?.components().count(), unit)))
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, unit)| unit)
+        .ok_or_else(|| format!("the file is in no Cargo package of {}.", project.name))
+}
+
+impl Lints for SaveChecks {
+    /// Clippy runs build scripts and macros, as the other checks do.
+    fn check(&self, project: &Project, file: &Path) -> Result<(), String> {
+        let Project { name, root, .. } = project;
+        let unit = unit_of(project, file)?;
+        let policy = Policy::at(&self.workspace, root);
+        let runs_code = policy.build_scripts && policy.proc_macros;
+        if !runs_code && policy.check == Checks::Off {
+            return Err(format!(
+                "Clippy would run code of {name}, and that is not allowed. Choose “Allow Project \
+                 to Run Its Code”."
+            ));
+        }
+        let build = self.workspace.build_configuration_for_root(root);
+        plan_lints(project, unit, self.toolchain(root).as_ref(), build.as_ref()).map(drop)
+    }
+
+    fn look(
+        &self,
+        project: Arc<Project>,
+        file: PathBuf,
+        asking: &Host,
+        then: LintEnd,
+    ) -> Result<(), String> {
+        let lint = Lint {
+            unit: unit_of(&project, &file)?.clone(),
+            project,
+            file,
+            host: asking.clone(),
+            then,
+        };
+        self.state.borrow_mut().lints.push_back(lint);
+        self.start_waiting(None);
+        Ok(())
     }
 }

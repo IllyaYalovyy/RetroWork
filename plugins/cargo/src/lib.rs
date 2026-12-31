@@ -52,7 +52,7 @@ use retrowork_platform::{TextLine, TextPoint, Tone, document_file::identity};
 use retrowork_projects::{
     ActionId, BuildConfiguration, DependencyFiles, Diagnostic, DiagnosticDetails, Fix, FixPart,
     Interpretation, Location, Project, ProjectProvider, RelatedInformation, Request, Scope,
-    SettingField, Severity, Target, TargetKind, Tools,
+    SettingField, Severity, Target, TargetKind, Tools, Unit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -502,36 +502,88 @@ impl CheckTool {
         toolchain: Option<&Toolchain>,
         configuration: Option<&BuildConfiguration>,
     ) -> Result<ProcessSpec, String> {
-        let details = project.workspace.as_ref();
-        let details = details.ok_or("the folder with the build output is not known")?;
-        let folder = details.build_folder.join(CHECK_FOLDER);
-        let mut spec = ProcessSpec::new(CARGO, &project.root).args([
-            match self {
-                Self::Check => "check",
-                Self::Clippy => "clippy",
-            },
-            "--workspace",
-            "--all-targets",
-            MESSAGE_FORMAT,
-            COLOR,
-        ]);
-        if let Some(configuration) = configuration {
-            let mut settings = CargoSettings::of(configuration)?;
-            settings.cargo_arguments.clear();
-            spec.args.extend(settings.options());
-            spec.env.clone_from(&configuration.environment);
-        }
-        let target = folder
-            .to_str()
-            .ok_or("check build directory is not valid UTF-8")?;
-        spec.args.extend([
-            format!("--target-dir={target}"),
-            format!("--config=build.build-dir={}", quoted(target)),
-        ]);
-        match toolchain {
-            Some(toolchain) => toolchain.pin(spec),
-            None => Ok(without_install(spec)),
-        }
+        let command = match self {
+            Self::Check => "check",
+            Self::Clippy => "clippy",
+        };
+        let settings = configuration.map(CargoSettings::of).transpose()?;
+        let spec = checking(project, &[command, "--workspace"], settings, configuration)?;
+        pinned(spec, toolchain)
+    }
+}
+
+/// Groups of Clippy that are reported wherever a lint of them applies, whatever the project
+/// or an attribute says. Lints that the project turned on itself are reported, too. None of
+/// them fails the run.
+const ALL_LINTS: [&str; 9] = [
+    "--",
+    "--cap-lints",
+    "warn",
+    "--force-warn",
+    "clippy::all",
+    "--force-warn",
+    "clippy::pedantic",
+    "--force-warn",
+    "clippy::nursery",
+];
+
+/// Plans a look at the package `unit` with nearly all that Clippy can find. It shares its
+/// folder with the checks of the workspace. Neither undoes what the other one built.
+pub fn plan_lints(
+    project: &Project,
+    unit: &Unit,
+    toolchain: Option<&Toolchain>,
+    configuration: Option<&BuildConfiguration>,
+) -> Result<ProcessSpec, String> {
+    let mut settings = configuration.map(CargoSettings::of).transpose()?;
+    if let Some(settings) = &mut settings {
+        // Cargo refuses features that the selected package does not have.
+        (settings.features).retain(|feature| match feature.split_once('/') {
+            Some((package, _)) => package == unit.name,
+            None => unit.features.contains(feature),
+        });
+    }
+    let command = ["clippy", "--no-deps", "--package", &unit.id];
+    let mut spec = checking(project, &command, settings, configuration)?;
+    spec.args.extend(ALL_LINTS.map(str::to_owned));
+    pinned(spec, toolchain)
+}
+
+/// Runs `command` on all targets with the `settings` of `configuration`, in the folder for
+/// checks.
+fn checking(
+    project: &Project,
+    command: &[&str],
+    settings: Option<CargoSettings>,
+    configuration: Option<&BuildConfiguration>,
+) -> Result<ProcessSpec, String> {
+    let details = project.workspace.as_ref();
+    let details = details.ok_or("the folder with the build output is not known")?;
+    let folder = details.build_folder.join(CHECK_FOLDER);
+    let mut spec = ProcessSpec::new(CARGO, &project.root)
+        .args(command.iter().copied())
+        .args(["--all-targets", MESSAGE_FORMAT, COLOR]);
+    if let Some(mut settings) = settings {
+        settings.cargo_arguments.clear();
+        spec.args.extend(settings.options());
+    }
+    if let Some(configuration) = configuration {
+        spec.env.clone_from(&configuration.environment);
+    }
+    let target = folder
+        .to_str()
+        .ok_or("check build directory is not valid UTF-8")?;
+    spec.args.extend([
+        format!("--target-dir={target}"),
+        format!("--config=build.build-dir={}", quoted(target)),
+    ]);
+    Ok(spec)
+}
+
+fn pinned(spec: ProcessSpec, toolchain: Option<&Toolchain>) -> Result<ProcessSpec, String> {
+    match toolchain {
+        Some(toolchain) => toolchain.pin(spec),
+        None => Ok(without_install(spec)),
     }
 }
 
@@ -1603,6 +1655,29 @@ mod tests {
         let many: Vec<String> = (0..200).map(|n| n.to_string()).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(select(&[], &many).is_err());
+    }
+
+    #[test]
+    fn a_strict_look_is_at_one_package_and_changes_nothing_of_the_checks() {
+        let mut project = project();
+        let build =
+            configuration(json!({ "features": ["fast", "app/fast", "other/slow", "slow"] }));
+        assert!(plan_lints(&project, &project.units[0], None, Some(&build)).is_err());
+        project.workspace = Some(retrowork_projects::model::WorkspaceDetails {
+            build_folder: "/work/target".into(),
+            ..Default::default()
+        });
+        let spec = plan_lints(&project, &project.units[0], None, Some(&build)).unwrap();
+        assert_eq!(spec.args[..4], ["clippy", "--no-deps", "--package", "app"]);
+        assert!(spec.args.contains(&"--features=fast,app/fast".to_owned()));
+        assert!(spec.args.ends_with(&words(&ALL_LINTS)));
+        let folder = "--target-dir=/work/target/retrowork-check".to_owned();
+        assert!(spec.args.contains(&folder));
+        let check = CheckTool::Clippy
+            .plan(&project, None, Some(&build))
+            .unwrap();
+        assert_eq!(check.args[..2], ["clippy", "--workspace"]);
+        assert!(check.args.contains(&folder) && !check.args.contains(&"--".to_owned()));
     }
 
     #[test]

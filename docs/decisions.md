@@ -2010,15 +2010,23 @@ related, so the pane only calls them similar. The smallest model can: it named a
 have no counterpart there. What it chose from the project did the same in nearly all
 cases. An answer costs less than a tenth of a cent and takes about four seconds.
 
-**Who reads the functions that the user changes.** The larger model. It named all
-of six made-up critical mistakes and 8 of 10 real mistakes that open-source
-projects had fixed, in 2 to 13 seconds and for up to three cents a function.
+**Who reads the functions that the user changes.** The smallest model of Claude. In 29
+functions it named 10 of 12 known weaknesses, in about 5 seconds and for $0.0006 each. Codex
+uses `gpt-6.2-sol` for both questions.
 
-**Why a second look.** A half-written function looks like a function with a bad
-mistake. Of twelve that were cut in the middle, one was called critical. A second
-question, which may read the project and is told to refute the claim, dropped both
-wrong claims of a test and kept all four right ones. It costs one to seven cents,
-and only for what is called critical.
+**Why a second question.** What the first model remarks is often wrong, a matter of taste
+or known to a tool. The second one is asked whether a remark is true for the code as it is,
+happens in ordinary use, makes the code clearly better and is reported by no tool. It
+takes a larger model, about 5 seconds and one cent, and only when there are remarks.
+
+**Why Clippy runs for these comments.** What a tool finds must not come as a comment, also
+if the project has not turned the lint on. So the groups `pedantic` and `nursery` are
+forced on for this run. `restriction` is not: its lints contradict each other and are
+meant to be chosen one by one. One that the project has chosen is among the findings. The
+run shares its folder with the checks after a save. On RetroWork, neither made the other
+build again: after a change in one package, the check took 4.8 seconds, this run 1.5, and
+the next check 0.9. The first run for a package takes longer, 46 seconds for one
+that depends on much.
 
 **How code is reviewed on request.** In parts of about 100 KB, not in one question
 for the project and not in one for each file. In eight files of open-source

@@ -33,6 +33,11 @@
 //! that it looks for, too. What it finds becomes comments. Those on critical
 //! mistakes stand out.
 //!
+//! The user also chooses how far down the list of topics it comments by itself, on
+//! functions that they changed. The module of a language finds these and has them read.
+//! This one keeps what is remarked, and knows which remarks the user has not seen and
+//! which ones they dismissed.
+//!
 //! The view model of the pane is native. The module of the comments view draws
 //! it.
 
@@ -54,7 +59,7 @@ mod window;
 use retrowork_host::work::Works;
 
 pub use thread::{Remark, ThreadId};
-pub use topic::Topic;
+pub use topic::{Level, Topic};
 
 #[cfg(feature = "window")]
 pub use window::*;

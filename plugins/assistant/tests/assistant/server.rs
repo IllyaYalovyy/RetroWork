@@ -347,3 +347,28 @@ fn a_server_stops_when_the_question_is_withdrawn() {
         (refused == Some(std::sync::mpsc::TryRecvError::Disconnected)).then_some(())
     });
 }
+
+#[test]
+fn functions_are_read_by_the_model_that_the_user_named() {
+    let server = Server::start(vec![answers("{\"kind\":1}"), answers("{\"kind\":2}")]);
+    let settings = format!("{}\nmodel = \"qwen\"", server.settings());
+    let mut fixture = Fixture::new(&settings, "");
+    for model in [Model::Reading, Model::Confirming] {
+        fixture.ask(&Topic { model, ..topic() }).unwrap();
+    }
+    let requests = server.requests();
+    let asked: Vec<_> = (requests.iter())
+        .map(|request| (&*request.target, request.body["model"].as_str().unwrap()))
+        .collect();
+    assert_eq!(asked, [("POST /v1/chat/completions", "qwen"); 2]);
+
+    // The one setting that helps for both is told.
+    let server = Server::start(vec![models(&["glm", "qwen"])]);
+    let mut fixture = Fixture::new(&server.settings(), "");
+    let topic = Topic {
+        model: Model::Reading,
+        ..topic()
+    };
+    let problem = "Choose a model in assistant.model: glm, qwen".to_owned();
+    assert_eq!(fixture.ask(&topic), Ok(vec![Heard::Answer(Err(problem))]));
+}

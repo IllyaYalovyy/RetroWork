@@ -514,8 +514,11 @@ impl Workbench {
                     let icon = toolbar::icon_named(&action.icon)?;
                     let (id, side) = (action.control(), list_side(location));
                     let chosen = choices.iter().find(|choice| choice.selected);
-                    let words = in_words
-                        .then(|| chosen.map_or_else(|| tip.clone(), |choice| choice.label.clone()));
+                    let words = in_words.then(|| {
+                        (self.platform.command_description(&command))
+                            .or_else(|| Some(chosen?.label.clone()))
+                            .unwrap_or_else(|| tip.clone())
+                    });
                     let button =
                         self.choice_button(id, icon, words, tip, command, choices, side, cx);
                     return Some(button.into_any_element());

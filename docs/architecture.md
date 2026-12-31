@@ -1932,7 +1932,7 @@ A comment can have up to 500 lines, and its file up to 4 MiB.
 
 `plugins/assistant` is the only module that talks to a language model. Another
 module describes a kind of question as a `Topic`: what the model is to do, the
-JSON schema of the answer, and whether a quick model or a capable one is wanted.
+JSON schema of the answer, and which of the models that the user chose is wanted.
 `Assistant::listen` gets a model ready for one question, and `Listener::ask` asks
 it. Dropping the listener withdraws the question. The answer arrives on the thread
 of the window, with the services of the module that asked. The settings of the module
@@ -1982,7 +1982,8 @@ it puts anything from a file into a question.
 
 ## Suggestions while writing
 
-`plugins/suggestions` has three parts with one pane.
+`plugins/suggestions` has a pane with two parts, and makes the comments that come by
+themselves.
 
 **What is missing.** `needs.rs` follows the caret while the pane is on screen.
 When the caret rests, it parses the file and looks for the innermost code around
@@ -2016,24 +2017,45 @@ the body is open, and picks those that do the same, or names one of the standard
 library. It is asked again when the signature changes, at most three times for a
 function. What the body calls already is not shown.
 
-**What was overlooked.** `remarks.rs` knows each function of the open Rust files by
-its path in the file and by a digest of its words and signs, so a comment or
-another format is no change. A function that the user typed in is read by the
-model when the caret has been elsewhere for two seconds, or when the file was
-saved and stays as it is for five. What a rename, a formatter or another program
-changed is the new state to compare with, and nothing is asked. Tests, functions
-of a few words, and code that is no Rust yet or has errors are left out. A question
-has the function with the code around it and what was remarked there before. At
-most two are open at a time, and after one without an answer there are none for
-five minutes. A remark names its line by the text of the line and follows it
-through edits. It ends with its function.
+**Comments that come by themselves.** `remarks.rs` knows each function of the open Rust
+files by its path in the file and by a digest of its words and signs, so another format is
+no change. A function that the user typed in is read when the caret has been elsewhere for
+two seconds, or when the file stays as it is for five after it was saved. What a rename, a
+formatter or another program changed is the new state to compare with, and nothing is
+asked. Tests, functions of a few words, and code that is no Rust yet or has errors are left
+out, and nothing is read before its file is saved.
 
-A remark that the model calls critical is checked before anybody sees it. A second
-question gives the claim to a model that may read the project and is told to
-refute it. What still holds is shown as critical, or becomes a comment if the user
-turned that on, and what does not is dropped. If that question has no answer, the
-remark is shown like any other. While comments are turned on, functions are read
-also when the pane is hidden.
+Reading a function has three steps, and each needs the one before it:
+
+1. `ProjectWorkspace::lint` has the tools of the language look at the file. For Rust that is
+   Clippy on the package of the file, with `clippy::all`, `clippy::pedantic` and
+   `clippy::nursery` forced on beside the settings of the project. The findings go only to
+   whoever asked, not to Problems. The checks after a save go first: they stop such a run,
+   which starts again after them. The answer has the text of the file as Clippy read it, and
+   the findings are looked up in that text, because the user goes on typing meanwhile. If
+   the package does not compile or leaves the file out, or if Clippy had another version of
+   the function, that waits for the next save.
+2. The first model gets the function with the code around it and the topics of the chosen
+   step, and makes remarks.
+3. The second model gets these remarks, the findings on the lines of the function, and the
+   comments that the user dismissed last. It confirms what is true, happens in ordinary
+   use, makes the code clearly better and is reported by no tool. For a remark that the
+   first model calls critical, it may read the project.
+
+If the function has changed meanwhile, the answer is dropped. Of what is confirmed, the
+most important remark becomes a comment. A function with such a comment is not read again
+while that is open. When the user changes the function, the second model tells whether the
+comment still holds, and if not, `Comments::outdate` resolves it. Comments knows which ones
+are unread and dismissed and keeps that with them. While five are unread, nothing is read.
+After a question without an answer, there are none for five minutes.
+
+The command Have Assistant Check Function goes the same way. It is refused where the tools
+cannot look, and a function that is not saved waits for the save. So no remark becomes a
+comment without the findings on the very function that the model has read.
+
+A module for another language implements `Lints` and adds it with
+`ProjectWorkspace::register_lints`. Where nobody can look, for example because the
+project may not run its code, there are no comments by themselves, and the pane says why.
 
 ## Tests that a model writes
 

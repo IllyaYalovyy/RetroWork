@@ -192,11 +192,17 @@ impl Chat<'_> {
         match names[..] {
             [] => Err("The server has no model".into()),
             [name] => Ok(name.into()),
-            _ => Err(format!(
-                "Choose a model in {}: {}",
-                self.topic.model.setting(),
-                names.join(", ")
-            )),
+            _ => {
+                let model = self.topic.model;
+                // One setting is enough for all but the quick questions.
+                let model = if model.is_for_functions() {
+                    Model::Capable
+                } else {
+                    model
+                };
+                let (setting, names) = (model.setting(), names.join(", "));
+                Err(format!("Choose a model in {setting}: {names}"))
+            }
         }
     }
 

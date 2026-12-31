@@ -53,6 +53,8 @@ pub struct PaneModel {
     pub focus: Option<(ThreadId, u64)>,
     /// What to say while nothing is listed.
     pub hint: String,
+    /// Why the assistant does not comment by itself, although the user wants that.
+    pub notice: Option<String>,
     /// What is wrong with files that keep comments.
     pub problems: Rc<[String]>,
 }
@@ -107,6 +109,10 @@ pub struct Card {
     pub critical: bool,
     /// What the remark of the assistant is about.
     pub topic: Option<Topic>,
+    /// Whether the assistant made it by itself.
+    pub unasked: bool,
+    /// Whether the user has not looked at it, if the assistant made it by itself.
+    pub unread: bool,
     /// What was said, the oldest first.
     pub entries: Vec<Said>,
     /// A question to the assistant that has no answer.
@@ -194,6 +200,10 @@ pub enum PaneEvent {
     Discard(ThreadId),
     /// Settle a comment, or take it up again.
     Resolve(ThreadId, bool),
+    /// The user looks at a comment that was unread.
+    Seen(ThreadId),
+    /// Put a comment away that the assistant made by itself, and never make it again.
+    Dismiss(ThreadId),
     /// Delete what was written at a time.
     Delete(ThreadId, DateTime<Utc>),
     /// Move a comment to the lines at the caret or in the selection.
@@ -249,6 +259,8 @@ impl Card {
             resolved: thread.resolved,
             critical: thread.critical,
             topic: thread.topic,
+            unasked: thread.unasked,
+            unread: thread.unread,
             entries: (thread.entries.iter())
                 .map(|entry| Said {
                     written: entry.written,

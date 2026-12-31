@@ -570,55 +570,118 @@ fn the_assistant_reviews_code_that_the_user_chooses(cx: &mut TestAppContext) {
         .unwrap();
 }
 
-/// Once the user turned that on, a critical mistake in a function that they
-/// changed is commented on without being asked. The rest waits in the pane.
+/// The user chooses in the header of Comments how far down the list the assistant
+/// comments by itself. A comment comes while they type on, which it does not disturb.
 #[gpui::test]
-fn the_assistant_comments_by_itself_only_on_critical_mistakes(cx: &mut TestAppContext) {
+fn a_comment_that_comes_by_itself_leaves_the_text_and_the_keyboard_alone(cx: &mut TestAppContext) {
     // Nothing is told of files in a folder whose name starts with a dot.
     let folder = tempfile::Builder::new().prefix("code").tempdir().unwrap();
-    let remark = |line: &str, text: &str, critical: bool| serde_json::json!({ "line": line, "remark": text, "critical": critical });
-    let remarks = [
-        remark("part.finish().twice()", "It deletes the input.", true),
-        remark("let part = input.part(1);", "`part` can be empty.", false),
-    ];
+    let folder = folder.path().canonicalize().unwrap();
     let answer = |output: serde_json::Value| serde_json::json!({ "type": "result", "structured_output": output, "total_cost_usd": 0.02 });
-    let remarks = answer(serde_json::json!({ "remarks": remarks }));
-    let checked =
-        answer(serde_json::json!({ "holds": true, "remark": "It deletes **all** input." }));
-    answer_with(
-        folder.path(),
-        &format!(
-            "read -r question\ncase \"$question\" in\n*'The claim is about'*) echo '{checked}' ;;\n\
-             *) echo '{remarks}' ;;\nesac\n"
-        ),
+    let remark = |line: &str, topic: &str, text: &str| serde_json::json!({ "line": line, "topic": topic, "remark": text, "critical": false });
+    let remarks = answer(serde_json::json!({ "remarks": [
+        remark("let mut sum = 0;", "idiom", "An iterator can add these."),
+        remark("for price in prices {", "naming", "`price` is a poor name."),
+    ] }));
+    let confirmed = answer(serde_json::json!({ "confirmed": [
+        { "number": 1, "remark": "`prices.iter().sum()` says the same.", "critical": false },
+    ] }));
+    // The second model answers when the test wants it to.
+    let go = folder.join("go");
+    let script = format!(
+        "read -r question\ncase \"$question\" in\n*'The remarks:'*)\n\
+         touch {asked:?}\nwhile [ ! -e {go:?} ]; do sleep 0.02; done\necho '{confirmed}' ;;\n\
+         *) echo '{remarks}' ;;\nesac\n",
+        asked = folder.join("asked"),
     );
-    let mut driver = comments_window(cx, folder.path());
+    answer_with(&folder, &script);
+    let root = folder.join("repository");
+    fs::create_dir_all(root.join("src")).unwrap();
+    git_fixture(&root, &["init"]).unwrap();
+    let manifest =
+        "[package]\nname = \"prices\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n";
+    fs::write(root.join("Cargo.toml"), manifest).unwrap();
+    let source = root.join("src/lib.rs");
+    let text = "//! Prices.\n\n/// Adds.\n#[must_use]\npub fn total(prices: &[u32]) -> u32 {\n    \
+                let mut sum = 0;\n    for price in prices {\n        sum += price;\n    }\n    \
+                sum\n}\n\n// \n";
+    fs::write(&source, text).unwrap();
+    let mut platform = build_platform(&Options {
+        state_dir: Some(folder.join("state")),
+        settings: Some(folder.join("settings.toml")),
+        ..Options::default()
+    });
+    let open = CommandId::literal(retrowork_projects::COMMAND_OPEN);
+    let directory = serde_json::json!({ "directory": root });
+    platform.execute(&open, Some(&directory)).unwrap();
+    let platform = open_test_source(platform, &source);
+    let mut driver = Headless::launch_sized(cx, platform, (1400, 900));
     let mut ui = Ui::new(&mut driver);
-    ui.expect_text_contains("doc.source", "fn main()").unwrap();
-    ui.click("menu.code").unwrap();
-    ui.click("menu.code.comment-on-critical").unwrap();
-    ui.click("doc.source").unwrap();
-    go_to_line(&mut ui, 5);
-    ui.press("end").unwrap();
-    ui.type_text(".twice()").unwrap();
-    go_to_line(&mut ui, 10);
-    ui.expect_text(
-        "status.message",
-        "Claude commented on a critical mistake in main.rs:5",
-    )
+    let slowly = Duration::from_secs(40);
+
+    const LEVEL: &str = "view.comments.list.action.comments.unasked";
+    ui.press("ctrl-alt-shift-c").unwrap();
+    ui.expect_text(LEVEL, "Unasked comments: off").unwrap();
+    ui.click(LEVEL).unwrap();
+    ui.click(&format!("{LEVEL}.idiom")).unwrap();
+    ui.expect_text(LEVEL, "Unasked comments: up to idiom")
+        .unwrap();
+    // Clippy runs the code of the project, which the user has to allow.
+    ui.allowing(slowly, |ui| {
+        ui.expect_text_contains(&id("notice"), "would run code of prices")
+    })
     .unwrap();
-    ui.expect_text("doc.tints", "5").unwrap();
-    ui.expect_focused("doc.source").unwrap();
+    ui.click(scenarios::PROJECTS_TAB).unwrap();
+    ui.click("view.projects.tree.button.allow-code").unwrap();
+    ui.allowing(slowly, |ui| ui.expect_absent(&id("notice")))
+        .unwrap();
+    ui.click("dock.right.hide").unwrap();
     ui.expect_absent("dock.right").unwrap();
 
-    ui.press("ctrl-alt-i").unwrap();
-    ui.expect_text_contains("view.suggestions.list.text", "`part` can be empty.")
+    ui.click("doc.source").unwrap();
+    go_to_line(&mut ui, 8);
+    ui.press("end").unwrap();
+    ui.press("backspace").unwrap();
+    ui.type_text(" + 1;").unwrap();
+    ui.press("ctrl-s").unwrap();
+    go_to_line(&mut ui, 13);
+    ui.press("end").unwrap();
+    let asked = folder.join("asked");
+    ui.allowing(slowly, |ui| {
+        ui.wait_for("the second model to be asked", |_| asked.exists())
+            .map(drop)
+    })
+    .unwrap();
+    // The user writes until the comment is there, and then on.
+    let mut written = "// ".to_owned();
+    fs::write(&go, "").unwrap();
+    let mut is_there = false;
+    while !is_there {
+        assert!(written.len() < 3000, "no comment came");
+        ui.type_text("word ").unwrap();
+        written.push_str("word ");
+        let shown = ui.wait_for("the window", |_| true).unwrap();
+        is_there = shown.text("doc.tints") == Some("6");
+    }
+    ui.type_text("end").unwrap();
+    written.push_str("end");
+    ui.expect_focused("doc.source").unwrap();
+    ui.expect_text_contains("doc.source", &written).unwrap();
+    let position = format!("Ln 13, Col {}", written.len() + 1);
+    ui.expect_text("status.position", &position).unwrap();
+    ui.expect_absent("dock.right").unwrap();
+    ui.expect_tooltip("status.assistant", "1 unread comment in Comments")
         .unwrap();
-    ui.click("doc.gutter-action.5").unwrap();
-    ui.expect_text(&id("row.0.said.0"), "It deletes **all** input.")
+
+    // Its mark leads to it. Then it is read.
+    ui.click("doc.gutter-action.6").unwrap();
+    ui.expect_text(&id("row.0.said.0"), "`prices.iter().sum()` says the same.")
         .unwrap();
-    ui.visible(&id("row.0.tag.critical")).unwrap();
+    ui.visible(&id("row.0.tag.idiom")).unwrap();
     ui.expect_absent(&id("row.1")).unwrap();
+    ui.click(&id("row.0.said.0.dismiss")).unwrap();
+    ui.expect_absent(&id("row.0")).unwrap();
+    ui.expect_text("doc.tints", "").unwrap();
 }
 
 /// A comment that another program makes above the first one is seen, as long as

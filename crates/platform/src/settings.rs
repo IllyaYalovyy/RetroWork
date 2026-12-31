@@ -93,6 +93,7 @@ pub struct SettingDefinition<T> {
     restart_required: bool,
     user_only: bool,
     check: Option<Check<T>>,
+    replaced: Option<Replaced<T>>,
 }
 
 /// Lists values to choose from, each with its name.
@@ -100,6 +101,9 @@ type Offers<T> = Box<dyn Fn() -> Vec<(T, String)>>;
 
 /// Refuses a typed value with the reason.
 type Check<T> = Box<dyn Fn(&T) -> Result<(), String>>;
+
+/// The key of an earlier setting, and what its value stands for now.
+type Replaced<T> = (&'static str, fn(&toml::Value) -> Option<T>);
 
 impl<T> SettingDefinition<T> {
     /// A setting under `key`, which must be `section.name` in lowercase
@@ -114,6 +118,7 @@ impl<T> SettingDefinition<T> {
             restart_required: false,
             user_only: false,
             check: None,
+            replaced: None,
         }
     }
 
@@ -151,6 +156,14 @@ impl<T> SettingDefinition<T> {
     /// the reason. The default must pass.
     pub fn check(mut self, check: impl Fn(&T) -> Result<(), String> + 'static) -> Self {
         self.check = Some(Box::new(check));
+        self
+    }
+
+    /// Takes the place of the setting that had the key `former`. A file that still has
+    /// that one counts as if it had what `read` makes of its value, until the user
+    /// changes this setting.
+    pub fn replaces(mut self, former: &'static str, read: fn(&toml::Value) -> Option<T>) -> Self {
+        self.replaced = Some((former, read));
         self
     }
 
@@ -245,6 +258,7 @@ impl fmt::Display for SettingProblem {
 
 type Validate = Rc<dyn Fn(&toml::Value) -> Result<(), String>>;
 type Options = Rc<dyn Fn() -> Vec<(toml::Value, String)>>;
+type ReadFormer = Rc<dyn Fn(&toml::Value) -> Option<toml::Value>>;
 
 /// What the platform keeps of a registered setting.
 struct Definition {
@@ -259,6 +273,8 @@ struct Definition {
     restart_required: bool,
     user_only: bool,
     validate: Validate,
+    /// The key of the setting that this one replaces, and how its value is read.
+    replaced: Option<(&'static str, ReadFormer)>,
 }
 
 /// One settings file and the values of its last valid read.
@@ -335,6 +351,16 @@ impl Inner {
         }
     }
 
+    /// The setting that takes the place of the one with the key `former`, and what
+    /// `value` of that stands for.
+    fn replacing(&self, former: &str, value: &toml::Value) -> Option<(String, toml::Value)> {
+        self.definitions.iter().find_map(|(key, definition)| {
+            let (replaced, read) = definition.replaced.as_ref()?;
+            let value = (*replaced == former).then(|| read(value))??;
+            Some((key.clone(), value))
+        })
+    }
+
     /// Checks every value of a parsed file. Either all are accepted or none.
     fn validate(
         &self,
@@ -343,6 +369,7 @@ impl Inner {
         table: toml::Table,
     ) -> Result<BTreeMap<String, toml::Value>, Vec<SettingProblem>> {
         let mut values = BTreeMap::new();
+        let mut former = Vec::new();
         let mut problems = Vec::new();
         let mut problem = |key: String, reason: String| {
             problems.push(SettingProblem {
@@ -361,7 +388,13 @@ impl Inner {
                 continue;
             };
             for (name, value) in entries {
-                let key = format!("{section}.{name}");
+                let mut key = format!("{section}.{name}");
+                let mut value = value;
+                let replacing = self.replacing(&key, &value);
+                let is_former = replacing.is_some();
+                if let Some(replacing) = replacing {
+                    (key, value) = replacing;
+                }
                 match self.definitions.get(&key) {
                     None => problem(key, "unknown setting".into()),
                     Some(definition)
@@ -375,6 +408,7 @@ impl Inner {
                         problem(key, reason.into());
                     }
                     Some(definition) => match (definition.validate)(&value) {
+                        Ok(()) if is_former => former.push((key, value)),
                         Ok(()) => {
                             values.insert(key, value);
                         }
@@ -382,6 +416,10 @@ impl Inner {
                     },
                 }
             }
+        }
+        // A file can have both. Then the new one counts.
+        for (key, value) in former {
+            values.entry(key).or_insert(value);
         }
         if problems.is_empty() {
             Ok(values)
@@ -459,6 +497,7 @@ impl Settings {
             restart_required,
             user_only,
             check,
+            replaced,
         } = definition;
         check_key(&key)?;
         if self.inner.borrow().definitions.contains_key(&key) {
@@ -496,6 +535,10 @@ impl Settings {
         });
         validate(&default_value)
             .map_err(|reason| format!("default of setting `{key}` is refused: {reason}"))?;
+        let replaced = replaced.map(|(former, read)| {
+            let read: ReadFormer = Rc::new(move |value| toml::Value::try_from(read(value)?).ok());
+            (former, read)
+        });
         let mut stored = Definition {
             owner: owner.clone(),
             place: 0,
@@ -507,6 +550,7 @@ impl Settings {
             // Values are fixed at start-up, before a project file is read.
             user_only: user_only || restart_required,
             validate,
+            replaced,
         };
         let settings = Rc::clone(self);
         let staged_key = key.clone();
@@ -676,28 +720,38 @@ impl Settings {
     ) -> Result<(), String> {
         let written = toml::Value::try_from(value).map_err(|error| error.to_string())?;
         self.check(key, &written)?;
-        let key = key.to_owned();
-        self.rewrite_user(shell, move |text| with_value(text, &key, &written))
+        let name = key.to_owned();
+        self.rewrite_user(key, shell, move |text| with_value(text, &name, &written))
     }
 
     /// Takes the value of `key` out of the user settings file, so that the
     /// setting has its default again. The rest of the file stays as it is.
     pub fn reset_user(&self, key: &str, shell: &mut Shell) -> Result<(), String> {
-        let key = key.to_owned();
-        self.rewrite_user(shell, move |text| without_value(text, &key))
+        let name = key.to_owned();
+        self.rewrite_user(key, shell, move |text| without_value(text, &name))
     }
 
-    /// Changes the text of the user settings file, which a new one starts with, and
-    /// applies it. Refuses a text that could not be applied.
+    /// Changes what the user settings file says about `key`, or a new file, and
+    /// applies it. The setting that `key` replaces goes. Refuses a text that could not
+    /// be applied.
     fn rewrite_user(
         &self,
+        key: &str,
         shell: &mut Shell,
         change: impl Fn(&str) -> Result<String, String> + 'static,
     ) -> Result<(), String> {
         let path = (self.file(SettingSource::User)).ok_or("no user settings file is configured")?;
         let describe = |reason: String| format!("cannot change {}: {reason}", path.display());
         let template = self.template(SettingSource::User);
-        let change = move |text: Option<&str>| change(text.unwrap_or(&template));
+        let former = (self.inner.borrow().definitions.get(key))
+            .and_then(|definition| definition.replaced.as_ref().map(|(former, _)| *former));
+        let change = move |text: Option<&str>| {
+            let changed = change(text.unwrap_or(&template))?;
+            match former {
+                Some(former) => without_value(&changed, former),
+                None => Ok(changed),
+            }
+        };
         let text = (self.user_files.text(&path).transpose()).map_err(describe)?;
         let changed = change(text.as_deref()).map_err(describe)?;
         let table = toml::from_str(&changed)

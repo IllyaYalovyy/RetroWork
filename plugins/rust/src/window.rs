@@ -216,8 +216,9 @@ impl Module for RustModule {
         policy::contribute(cx, &workspace)?;
         debugger::contribute(cx, &workspace)?;
         runnables::contribute(cx, &servers, &workspace)?;
-        let checks = Rc::new(SaveChecks::new(Rc::clone(&workspace), cx.host()));
+        let checks = SaveChecks::new(Rc::clone(&workspace), cx.host());
         cx.provide(Rc::clone(&checks))?;
+        workspace.register_lints(cx, checks.clone())?;
         let projects = Rc::downgrade(&workspace);
         let prime_caches = cx.setting(
             SettingDefinition::new(

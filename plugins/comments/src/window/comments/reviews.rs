@@ -549,6 +549,7 @@ impl Comments {
             topic: finding.topic(),
             text: finding.text,
             critical: finding.critical,
+            unasked: false,
         };
         self.begin(state, home, (ThreadId::unique(), path, lines), remark);
     }

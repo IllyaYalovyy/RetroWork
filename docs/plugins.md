@@ -196,6 +196,9 @@ with a digest of its path. Each comment is a JSON file in it:
   `mistake`, `concurrency`, `performance`, `naming`, `structure`, `idiom`,
   `nitpick`, or `requested` for what the user asked for in their own words. It can
   be left out.
+- `unasked` is true if the assistant made the comment by itself, and `unread` until the
+  user has seen it. `dismissed` has the time at which the user dismissed it. Other
+  programs leave these three out.
 
 To reply, read the file, add an entry, write the result to a new file and
 rename it over the old one. The file name of a new comment is free, except

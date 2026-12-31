@@ -466,6 +466,15 @@ pub struct Diagnostic {
     pub details: Arc<DiagnosticDetails>,
 }
 
+/// What the tools of a language have against a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Findings {
+    /// The file as the tools read it. The editor can have another text by now.
+    pub text: String,
+    /// What they found in it. The places are those in `text`.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 /// What one line of tool output means.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Interpretation {

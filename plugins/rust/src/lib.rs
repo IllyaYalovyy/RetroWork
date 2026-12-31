@@ -102,6 +102,7 @@ pub fn works(works: &mut Works) {
     works
         .add::<ask::ReadModules>()
         .add::<check::CheckProject>()
+        .add::<check::LintPackage>()
         .add::<processes::ListProcesses>()
         .add::<processes::FindProcess>();
 }

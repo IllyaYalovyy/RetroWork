@@ -14,21 +14,21 @@ mod reuse;
 use std::{cell::Cell, path::Path, rc::Rc};
 
 use retrowork_assistant::Assistant;
-use retrowork_comments::Comments;
+use retrowork_comments::{Comments, VIEW_COMMENTS};
 use retrowork_editor::MENU_EDIT;
 use retrowork_host::work::Works;
 use retrowork_language_server::{LanguageServers, MENU_CODE};
 use retrowork_platform::{
     ActivationContext, ActivationError, Alarm, CommandDefinition, CommandError, CommandId,
     Dependency, DocumentId, MenuId, Module, ModuleManifest, Shell, ViewId, ViewLocation,
-    core::MENU_VIEW, document_session::DocumentSession, host::Host, settings::SettingDefinition,
+    core::MENU_VIEW, document_session::DocumentSession, host::Host,
 };
 use retrowork_projects::ProjectWorkspace;
 use semver::Version;
 
 use needs::Needs;
 use pane::Pane;
-use remarks::{Remarks, Services};
+use remarks::Remarks;
 use reuse::Reuse;
 
 /// Module id.
@@ -39,12 +39,8 @@ pub const VIEW_SUGGESTIONS: &str = "suggestions.list";
 pub const COMMAND_SHOW: &str = "suggestions.show";
 /// Puts the selected suggestion into the text, or shows the pane if it is hidden.
 pub const COMMAND_INSERT: &str = "suggestions.insert";
-/// Has the assistant read the function at the caret now, and shows the pane.
+/// Has the assistant read the function at the caret now, and shows Comments.
 pub const COMMAND_CHECK: &str = "suggestions.check";
-/// Lets the assistant comment on critical mistakes by itself, or not any more.
-pub const COMMAND_CRITICAL: &str = "suggestions.comment-on-critical";
-/// Whether the assistant comments on critical mistakes by itself.
-const SETTING_CRITICAL: &str = "suggestions.critical-comments";
 
 /// The most text of a file that is looked at, in bytes. The thread of the window
 /// parses it when the caret rests, 20 milliseconds for 100 KB.
@@ -75,16 +71,6 @@ impl Module for SuggestionsModule {
         let assistant = cx.require_service::<Assistant>()?;
         let comments = cx.require_service::<Comments>()?;
         let servers = cx.require_service::<LanguageServers>()?;
-        let critical = cx.setting(
-            SettingDefinition::new(
-                SETTING_CRITICAL,
-                false,
-                "Whether the assistant comments by itself when it finds an extremely critical \
-                 mistake in a function that you changed. Then it reads each function that you \
-                 leave, also while the Suggestions pane is closed.",
-            )
-            .user_only(),
-        )?;
         let workspace = cx.require_service::<ProjectWorkspace>()?;
         let needs = Needs::new(
             Rc::clone(&assistant),
@@ -97,13 +83,12 @@ impl Module for SuggestionsModule {
             Rc::clone(&workspace),
             cx.host(),
         ));
-        let services = Services {
-            assistant: Rc::clone(&assistant),
-            comments: Rc::clone(&comments),
+        let remarks = Rc::new(Remarks::new(
+            Rc::clone(&assistant),
+            Rc::clone(&comments),
             workspace,
-            settings: cx.require_service()?,
-        };
-        let remarks = Rc::new(Remarks::new(services, critical, cx.host()));
+            cx.host(),
+        ));
         cx.provide(Rc::clone(&needs))?;
         cx.provide(Rc::clone(&reuse))?;
         cx.provide(Rc::clone(&remarks))?;
@@ -113,7 +98,6 @@ impl Module for SuggestionsModule {
         let pane = Rc::new(Pane {
             needs,
             reuse,
-            remarks: Rc::clone(&remarks),
             assistant,
             comments,
             has_suggested: Cell::default(),
@@ -129,7 +113,7 @@ impl Module for SuggestionsModule {
         cx.view_on_demand(&view)?;
         cx.session_state(pane.clone())?;
         contribute_pane_commands(cx, pane)?;
-        contribute_remark_commands(cx, &remarks)
+        contribute_check(cx, &remarks)
     }
 }
 
@@ -179,8 +163,8 @@ fn contribute_pane_commands(
     cx.key_binding("ctrl-alt-i", insert, None)
 }
 
-/// The commands that have the assistant look at functions.
-fn contribute_remark_commands(
+/// The command that has the assistant read a function.
+fn contribute_check(
     cx: &mut ActivationContext<'_>,
     remarks: &Rc<Remarks>,
 ) -> Result<(), ActivationError> {
@@ -190,29 +174,14 @@ fn contribute_remark_commands(
     cx.register_command(
         CommandDefinition::new(check.clone(), title, move |cx| {
             asked.check_here(cx.shell).map_err(CommandError::failed)?;
-            cx.shell.show_view(ViewId::literal(VIEW_SUGGESTIONS));
+            cx.shell.show_view(ViewId::literal(VIEW_COMMENTS));
             Ok(())
         })
         .available_when(move |shell, _, _| known.can_check(shell)),
     )?;
     cx.command_keywords(&check, &["claude", "ai", "review", "overlooked"])?;
-    let menu = || MenuId::literal(MENU_CODE);
-    cx.menu_item(menu(), "check-function", title, check, None, 111)?;
-
-    let critical = CommandId::literal(COMMAND_CRITICAL);
-    let (known, on, switched) = (Rc::clone(remarks), Rc::clone(remarks), Rc::clone(remarks));
-    let title = "Let Assistant Comment on Critical Mistakes";
-    cx.register_command(
-        CommandDefinition::new(critical.clone(), title, move |cx| {
-            switched
-                .switch_critical(cx.shell)
-                .map_err(CommandError::failed)
-        })
-        .available_when(move |_, _, _| known.can_look())
-        .checked_when(move |_| on.comments_on_critical()),
-    )?;
-    cx.command_keywords(&critical, &["claude", "ai", "automatic", "warn"])?;
-    cx.menu_item(menu(), "comment-on-critical", title, critical, None, 112)
+    let menu = MenuId::literal(MENU_CODE);
+    cx.menu_item(menu, "check-function", title, check, None, 111)
 }
 
 /// The Rust file that the user edits, if any.

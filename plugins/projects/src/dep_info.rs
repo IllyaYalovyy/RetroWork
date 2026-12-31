@@ -31,6 +31,13 @@ pub struct DependencyFiles {
     incomplete: bool,
 }
 
+impl CompilerInputs {
+    /// Whether the compiler is known to have read this file.
+    pub fn has(&self, file: &Path) -> bool {
+        self.paths.contains(file)
+    }
+}
+
 impl DependencyFiles {
     /// Keeps the possible names of one artifact's dependency list within the run's budget.
     pub fn insert(&mut self, candidates: Vec<PathBuf>) {

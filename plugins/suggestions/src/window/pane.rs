@@ -2,12 +2,11 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use retrowork_assistant::{Assistant, STOPPED};
-use retrowork_comments::Comments;
+use retrowork_assistant::{Assistant, Model};
+use retrowork_comments::{Comments, VIEW_COMMENTS};
 use retrowork_platform::{
     CommandContext, CommandError, FocusTarget, MarkdownModel, SessionState, Shell, TableColumn,
-    TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewProvider, counted,
-    markdown_text,
+    TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewProvider, markdown_text,
 };
 use serde_json::{Value, json};
 
@@ -18,8 +17,6 @@ use crate::{
         code::Kind,
         edited,
         needs::{self, Needs, Proposals},
-        overlooked,
-        remarks::{self, Open, Outcome, Remarks},
         reuse::{self, Function, Progress, Reuse},
     },
 };
@@ -28,14 +25,8 @@ use crate::{
 /// files and pages.
 const LINK: &str = "suggestions:";
 const ASK_AGAIN: &str = "ask-again";
-const CHECK: &str = "check";
-const GO_ON: &str = "go-on";
-const CRITICAL: &str = "critical";
+const SHOW_COMMENTS: &str = "comments";
 const WRITE_ANYWAY: &str = "write-anyway";
-/// These have the number of a remark behind them.
-const GO: &str = "go/";
-const COMMENT: &str = "comment/";
-const DISMISS: &str = "dismiss/";
 /// This one has the number of a function of the project behind it.
 const KNOWN: &str = "known/";
 
@@ -54,21 +45,17 @@ This pane tells what the code at the caret still lacks: the fields of a value, t
 project.";
 const MODELS_DO: &str = "\
 A model can also tell whether a function that you begin is there already, in the project or in \
-Rust, and what you may have overlooked in one that you changed. It proposes fields and values for \
-structs.";
+Rust. It proposes fields and values for structs.";
 /// What goes to a model, which the user reads before they choose one.
 const MODELS_GET: &str = "\
-A model that you choose gets the signature of a new function with up to 20 similar ones, a \
-function that you changed when you leave it while this pane is open, and a struct when you pause \
-in it, with the code around it up to 12 KB. Before it calls a mistake critical, it may read other \
-files of the project.";
+A model that you choose gets the signature of a new function with up to 20 similar ones, and a \
+struct when you pause in it, with the code around it up to 12 KB. It reads the functions that you \
+change only if you let it comment by itself.";
 
-/// Shows the suggestions and the remarks, and carries out what the user asks for
-/// there.
+/// Shows the suggestions, and carries out what the user asks for there.
 pub(crate) struct Pane {
     pub(crate) needs: Rc<Needs>,
     pub(crate) reuse: Rc<Reuse>,
-    pub(crate) remarks: Rc<Remarks>,
     pub(crate) assistant: Rc<Assistant>,
     pub(crate) comments: Rc<Comments>,
     /// Whether it had something to suggest, now or before a restart. It says no
@@ -148,42 +135,6 @@ fn unlisted(shown: &needs::Shown) -> String {
         }
         Err(problem) => markdown_text(problem),
     }
-}
-
-/// What the model that reads functions is doing or did last, if anything.
-fn read(shown: &remarks::Shown) -> Option<String> {
-    let by = shown.by.as_deref()?;
-    if !shown.read.is_empty() {
-        let names: Vec<_> = shown.read.iter().map(|name| code(name)).collect();
-        return Some(format!("{by} is reading {}…", names.join(" and ")));
-    }
-    Some(match shown.outcome.as_ref()? {
-        Outcome::Remarks(name, 0) => format!(
-            "{by} read {} and found nothing that you overlooked.",
-            code(name)
-        ),
-        Outcome::Remarks(name, count) => format!(
-            "{by} read {} and found {} that you may have overlooked.",
-            code(name),
-            counted(*count, "thing")
-        ),
-        Outcome::Commented(name) => format!(
-            "{by} read {} and commented on a critical mistake in it.",
-            code(name)
-        ),
-        Outcome::Failed(name, problem, _) => format!(
-            "{by} gave no answer about {}.\n\n{}\n\n{}",
-            code(name),
-            markdown_text(problem),
-            link("Go on", GO_ON)
-        ),
-        Outcome::Unchecked(name, _) => format!(
-            "{by} did not finish checking a remark on {} that it called critical, so that \
-             remark may be wrong.\n\n{STOPPED}\n\n{}",
-            code(name),
-            link("Go on", GO_ON)
-        ),
-    })
 }
 
 /// What there is to say about the new function at the caret, in a sentence.
@@ -281,27 +232,6 @@ fn reuse(shown: &reuse::Shown, by: &str) -> String {
     text
 }
 
-/// A remark with what can be done about it, as Markdown.
-fn remark(open: &Open) -> String {
-    let (name, file, line) = open.place();
-    let number = open.number;
-    let critical = if open.remark.critical {
-        "**Critical** · "
-    } else {
-        ""
-    };
-    let place = link(
-        &format!("{} in {}:{line}", code(name), markdown_text(&file)),
-        &format!("{GO}{number}"),
-    );
-    let comment = link("Make it a comment", &format!("{COMMENT}{number}"));
-    let dismiss = link("Dismiss", &format!("{DISMISS}{number}"));
-    format!(
-        "{RULE}\n\n{critical}{place}\n\n{}\n\n{comment} · {dismiss}",
-        open.remark.text.trim()
-    )
-}
-
 impl Pane {
     /// Puts the selected suggestion into the text, or shows the pane if it is
     /// hidden.
@@ -325,21 +255,25 @@ impl Pane {
     /// What the pane is for, and whom the user can ask to help, as Markdown.
     /// `offers` tells whether the code at the caret is something that a model
     /// helps with.
-    fn about(&self, remarks: &remarks::Shown, offers: bool) -> String {
+    fn about(&self, offers: bool) -> String {
         let is_new = !self.has_suggested.get();
         let mut blocks = Vec::new();
         if is_new {
             blocks.push(LACKS.to_owned());
         }
-        if remarks.by.is_none() {
-            if offers {
-                if is_new {
-                    blocks.push(MODELS_DO.to_owned());
-                }
-                blocks.extend([MODELS_GET.to_owned(), Assistant::offer()]);
+        if let Some(name) = self.assistant.name(Model::Reading) {
+            if is_new {
+                blocks.push(format!(
+                    "{name} can also read the functions that you change, and comment on what it \
+                     notices. You choose in {} how much of that you want.",
+                    link("Comments", SHOW_COMMENTS)
+                ));
             }
-        } else if is_new {
-            blocks.push(self.explanation(remarks.comments));
+        } else if offers {
+            if is_new {
+                blocks.push(MODELS_DO.to_owned());
+            }
+            blocks.extend([MODELS_GET.to_owned(), Assistant::offer()]);
         }
         if blocks.is_empty() {
             return String::new();
@@ -348,46 +282,15 @@ impl Pane {
         joined(blocks)
     }
 
-    /// What the model does by itself. `comments` tells whether it comments on
-    /// critical mistakes.
-    fn explanation(&self, comments: bool) -> String {
-        let name = self.assistant.name(overlooked::MODEL).unwrap_or_default();
-        let critical = if comments {
-            let stop = link("Stop that", CRITICAL);
-            format!(
-                "It comments on the line when it finds an extremely critical mistake, also while \
-                 this pane is closed. {stop}"
-            )
-        } else {
-            let start = link("Turn that on", CRITICAL);
-            format!(
-                "It can also comment on the line when it finds an extremely critical mistake, \
-                 even while this pane is closed. {start}"
-            )
-        };
-        format!(
-            "When you leave a function that you changed, {name} reads it and tells here what you \
-             may have overlooked. Most functions are right, and then it says so.\n\n{critical}"
-        )
-    }
-
     /// What the user can ask for.
-    fn actions(needs: Option<&needs::Shown>, remarks: &remarks::Shown) -> String {
-        if remarks.by.is_none() {
-            return String::new();
-        }
-        let mut links = Vec::new();
-        if let Some(name) = &remarks.here {
-            links.push(link(&format!("Check {} now", code(name)), CHECK));
-        }
+    fn actions(needs: Option<&needs::Shown>) -> String {
         let proposals = needs.and_then(|needs| needs.proposals.as_ref());
-        if matches!(proposals, Some(Proposals::Known(_) | Proposals::Failed(_))) {
-            links.push(link("Propose others", ASK_AGAIN));
+        match proposals {
+            Some(Proposals::Known(_) | Proposals::Failed(_)) => {
+                format!("{RULE}\n\n{}", link("Propose others", ASK_AGAIN))
+            }
+            _ => String::new(),
         }
-        if links.is_empty() {
-            return String::new();
-        }
-        format!("{RULE}\n\n{}", links.join(" · "))
     }
 
     /// Does what a link of the pane stands for.
@@ -399,54 +302,30 @@ impl Pane {
             self.comments.follow_link(link, cx.shell);
             return Ok(());
         };
-        let number = |prefix| action.strip_prefix(prefix)?.parse::<u64>().ok();
-        let done = if let Some(number) = number(KNOWN) {
-            self.reuse.go_to(number as usize, cx.shell);
-            Ok(())
-        } else if let Some(number) = number(GO) {
-            self.remarks.go_to(number, cx.shell);
-            Ok(())
-        } else if let Some(number) = number(COMMENT) {
-            self.remarks.keep(number, cx.shell)
-        } else if let Some(number) = number(DISMISS) {
-            self.remarks.dismiss(number);
-            Ok(())
-        } else {
-            match action {
-                CRITICAL => self.remarks.switch_critical(cx.shell),
-                CHECK => self.remarks.check_here(cx.shell),
-                WRITE_ANYWAY => {
-                    self.reuse.dismiss();
-                    Ok(())
-                }
-                ASK_AGAIN => {
-                    self.needs.ask_again();
-                    Ok(())
-                }
-                GO_ON => {
-                    self.remarks.go_on();
-                    Ok(())
-                }
-                _ => Ok(()),
-            }
-        };
-        done.map_err(CommandError::failed)
+        if let Some(number) = action.strip_prefix(KNOWN).and_then(|it| it.parse().ok()) {
+            self.reuse.go_to(number, cx.shell);
+        }
+        match action {
+            SHOW_COMMENTS => cx.shell.show_view(ViewId::literal(VIEW_COMMENTS)),
+            WRITE_ANYWAY => self.reuse.dismiss(),
+            ASK_AGAIN => self.needs.ask_again(),
+            _ => {}
+        }
+        Ok(())
     }
 }
 
 impl ViewProvider for Pane {
     fn content(&self, shell: &Shell) -> ViewContent {
         let needs = self.needs.shown();
-        let remarks = self.remarks.shown();
         let by = self.needs.signature();
         let reuse_by = self.assistant.signature(reuse::MODEL);
         let reused = self.reuse.shown();
         let is_begun = !reused.same.is_empty() || !reused.alike.is_empty();
         let is_listed = needs.as_ref().is_some_and(|needs| !needs.listed.is_empty());
-        if is_listed || is_begun || !remarks.open.is_empty() {
+        if is_listed || is_begun {
             self.has_suggested.set(true);
         }
-        let read = read(&remarks);
         let proposed =
             (needs.as_ref().zip(by.as_deref())).and_then(|(needs, by)| proposed(needs, by));
         let begun = begun(&reused, reuse_by.as_deref(), needs.is_none());
@@ -454,8 +333,7 @@ impl ViewProvider for Pane {
         let why = match &needs {
             Some(needs) => (!is_listed && proposed.is_none()).then(|| unlisted(needs)),
             None => {
-                let is_silent =
-                    read.is_none() && begun.is_none() && !is_begun && remarks.open.is_empty();
+                let is_silent = begun.is_none() && !is_begun;
                 let why = if edited(shell).is_some() {
                     NOWHERE
                 } else {
@@ -470,11 +348,10 @@ impl ViewProvider for Pane {
                 .is_some_and(|needs| matches!(needs.code.kind, Kind::Definition { .. }));
         let rest = [
             reuse(&reused, reuse_by.as_deref().unwrap_or_default()),
-            (remarks.open.iter().map(remark).collect::<Vec<_>>()).join("\n\n"),
-            Self::actions(needs.as_ref(), &remarks),
-            self.about(&remarks, offers),
+            Self::actions(needs.as_ref()),
+            self.about(offers),
         ];
-        let happened = [read, proposed, begun, why].into_iter().flatten();
+        let happened = [proposed, begun, why].into_iter().flatten();
         let Some(needs) = needs.filter(|_| is_listed) else {
             return ViewContent::Markdown(MarkdownModel {
                 text: joined(happened.chain(rest)).into(),

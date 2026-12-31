@@ -1,20 +1,22 @@
 //! Runs Cargo's checks of a project beside its files.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
-use retrowork_cargo::{CheckTool, Toolchain, check_diagnostic, collect_dependency_files};
+use retrowork_cargo::{
+    CheckTool, Toolchain, check_diagnostic, collect_dependency_files, plan_lints,
+};
 use retrowork_host::{
-    RunEvent, Stop,
+    RawPath, RunEvent, Stop,
     files::Files,
     place::Place,
     run,
     task::{MAX_STDOUT_RECORD_BYTES, OutputLine, ProcessSpec, Stream, TaskOutcome},
-    work::{Link, Lost, Work},
+    work::{Link, Lost, Never, Work},
 };
 use retrowork_platform::Severity;
 use retrowork_projects::{
-    BuildConfiguration, CargoOutput, CompilerInputs, DependencyFiles, Diagnostic, Project,
-    VerificationOutcome,
+    BuildConfiguration, CargoOutput, CompilerInputs, DependencyFiles, Diagnostic, Findings,
+    Project, Unit, VerificationOutcome,
 };
 use serde::{Deserialize, Serialize};
 
@@ -76,10 +78,66 @@ impl Work for CheckProject {
     }
 }
 
+/// Has Clippy look at a package with nearly all that it can find.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct LintPackage {
+    pub(crate) project: Arc<Project>,
+    pub(crate) unit: Unit,
+    pub(crate) toolchain: Option<Toolchain>,
+    pub(crate) build: Option<BuildConfiguration>,
+    /// Only what is found in this file is of interest.
+    pub(crate) file: RawPath,
+}
+
+impl Work for LintPackage {
+    const NAME: &'static str = "lint a package";
+    type Request = Stop;
+    type Event = Never;
+    /// `None` if the package does not compile or leaves the file out, or if it was
+    /// stopped. Fails when Cargo cannot start.
+    type Answer = Result<Option<Findings>, String>;
+
+    fn run(self, place: &Place, link: &Link<Stop, Never>) -> Self::Answer {
+        let (toolchain, build) = (self.toolchain.as_ref(), self.build.as_ref());
+        let spec = plan_lints(&self.project, &self.unit, toolchain, build)?;
+        let read = || {
+            (place.files().read_to_string(&self.file))
+                .map_err(|error| format!("Cannot read {}: {error}", self.file.display()))
+        };
+        let mut text = read()?;
+        loop {
+            let mut reader = Reader::new(place.files(), &self.project);
+            reader.wanted = Some(&self.file);
+            let end = run(place, &spec, MAX_STDOUT_RECORD_BYTES, link, |event| {
+                if let RunEvent::Output(lines) = event {
+                    reader.read(&lines);
+                }
+            })?;
+            let checked = reader.finish(CheckTool::Clippy, &end.outcome);
+            if checked.verdict != VerificationOutcome::Passed || !checked.inputs.has(&self.file) {
+                return Ok(None);
+            }
+            let now = read()?;
+            if now == text {
+                let diagnostics = checked.diagnostics;
+                return Ok(Some(Findings { text, diagnostics }));
+            }
+            // It was written meanwhile, so nobody knows which text Clippy has read.
+            text = now;
+        }
+    }
+
+    fn lost(lost: Lost) -> Self::Answer {
+        Err(lost.into())
+    }
+}
+
 /// Reads what Cargo prints.
 struct Reader<'a> {
     files: &'a Files,
     project: &'a Project,
+    /// Warnings elsewhere are left out.
+    wanted: Option<&'a Path>,
     output: CargoOutput,
     dependencies: DependencyFiles,
     diagnostics: Vec<Diagnostic>,
@@ -99,6 +157,7 @@ impl<'a> Reader<'a> {
         Self {
             files,
             project,
+            wanted: None,
             output: CargoOutput::default(),
             dependencies: DependencyFiles::default(),
             diagnostics: Vec::new(),
@@ -124,12 +183,18 @@ impl<'a> Reader<'a> {
             // Only an error in a source still counts when the list is full.
             if (!self.has_more || !self.has_source_error)
                 && let Some(found) = check_diagnostic(self.files, self.project, line)
+                && self.is_wanted(&found)
             {
                 error = self.keep(found).or(error);
             }
         }
         let is_new = progress.is_some() || error.is_some();
         is_new.then_some(Said::News { progress, error })
+    }
+
+    fn is_wanted(&self, found: &Diagnostic) -> bool {
+        let file = found.location.as_ref().map(|location| &*location.file);
+        self.wanted.is_none() || self.wanted == file || found.severity == Severity::Error
     }
 
     fn keep_for_failure(&mut self, line: &str) {
