@@ -415,10 +415,7 @@ fn main() {
                     send(Response::new_ok(request.id, Value::Null));
                 }
                 "fake/server-status" => {
-                    send(Notification::new(
-                        "experimental/serverStatus".into(),
-                        request.params,
-                    ));
+                    send(Notification::new("fake/status".into(), request.params));
                     send(Response::new_ok(request.id, Value::Null));
                 }
                 "fake/semantic-refresh" => {

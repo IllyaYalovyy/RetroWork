@@ -404,7 +404,7 @@ impl Known {
     }
 }
 
-/// What a symbol is, in the words of the IDE. Servers for Rust report traits as
+/// What a symbol is, in the words of the IDE. Servers report traits as
 /// interfaces and implementations as objects.
 pub(crate) fn name_kind(kind: SymbolKind) -> NameKind {
     match kind {

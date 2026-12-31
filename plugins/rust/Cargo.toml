@@ -16,6 +16,7 @@ window = [
     "dep:rustix",
     "dep:semver",
     "dep:serde_json",
+    "dep:url",
     "retrowork-cargo/window",
     "retrowork-editor/window",
     "retrowork-language-server/window",
@@ -46,6 +47,7 @@ semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
 toml = { workspace = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }

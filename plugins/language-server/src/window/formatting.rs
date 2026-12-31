@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::{
     LanguageServers, MENU_CODE, RequestError, text,
-    window::{edits, navigation::active_session},
+    window::{Unformatted, edits, navigation::active_session},
 };
 
 /// Formats the active document through its language server.
@@ -176,10 +176,9 @@ impl Formatter {
             return;
         };
         let path = session.path();
-        let rust = self
-            .servers
-            .spec_of(&session)
-            .is_some_and(|(spec, _)| spec.name == "rust-analyzer");
+        let hint =
+            (self.servers.spec_of(&session)).and_then(|(spec, _)| spec.formatting_hint.clone());
+        let explain = move |answer: Unformatted<'_>| hint.as_ref().and_then(|hint| hint(answer));
         let encoding = self.servers.encoding(document);
         let source = session.text();
         let options = FormattingOptions {
@@ -225,13 +224,17 @@ impl Formatter {
                             RequestError::Server { message, .. } => message,
                             error => error.to_string(),
                         };
-                        format_error(&reason, rust)
+                        explain(Unformatted::Failed(&reason)).unwrap_or(reason)
                     })
                     .and_then(|value| {
-                        if rust && value.is_null() {
-                            let selection = method == RangeFormatting::METHOD;
-                            return Err(syntax_error(&session)
-                                .unwrap_or_else(|| unconfirmed_rustfmt(selection)));
+                        let unformatted = Unformatted::Null {
+                            selection: method == RangeFormatting::METHOD,
+                            problems: &session.analysis_diagnostics(),
+                        };
+                        if value.is_null()
+                            && let Some(reason) = explain(unformatted)
+                        {
+                            return Err(reason);
                         }
                         decode(value, path, &source, session.cursor(), encoding)
                     });
@@ -271,56 +274,11 @@ fn decode(
     Ok(Some((after.text, after.cursor.unwrap_or(cursor))))
 }
 
-/// The first syntax error that the analysis found in the text. Rustfmt formats
-/// only what it can parse.
-fn syntax_error(session: &DocumentSession) -> Option<String> {
-    let problems = session.analysis_diagnostics();
-    let error = (problems.iter())
-        .find(|problem| problem.details.code.as_deref() == Some("syntax-error"))?;
-    let message = error.message.trim_start_matches("Syntax Error: ");
-    Some(format!(
-        "Syntax error in line {}: {message}",
-        error.start.line
-    ))
-}
-
-/// A null reply has no per-request diagnostic. The server log belongs to the process.
-fn unconfirmed_rustfmt(selection: bool) -> String {
-    let prerequisite = if selection {
-        " Selection formatting requires nightly rustfmt."
-    } else {
-        ""
-    };
-    format!(
-        "No edits returned. Formatting could not be confirmed.{prerequisite} If rustfmt is missing, run `rustup component add rustfmt`. See Language Server in Output for details."
-    )
-}
-
 fn method(range: &Option<Bytes<usize>>) -> &'static str {
     if range.is_some() {
         RangeFormatting::METHOD
     } else {
         Formatting::METHOD
-    }
-}
-
-fn format_error(reason: &str, rust: bool) -> String {
-    let lower = reason.to_ascii_lowercase();
-    if rust
-        && lower.contains("rustfmt")
-        && [
-            "not installed",
-            "not available",
-            "failed to spawn",
-            "not found",
-            "no such file",
-        ]
-        .iter()
-        .any(|phrase| lower.contains(phrase))
-    {
-        format!("{reason}. Run `rustup component add rustfmt`.")
-    } else {
-        reason.to_owned()
     }
 }
 

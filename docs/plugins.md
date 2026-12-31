@@ -333,6 +333,20 @@ thread when a document first opens and may look at metadata but not read
 files. Names must be unique; a second registration of a name fails
 activation.
 
+`language_title` is the language in the words of the user, which status texts name.
+Optional fields say what only this server does, and are `None` (or `Value::Null`) for a
+server that keeps to the protocol:
+
+- `experimental_capabilities`: the extensions that the server is told the client knows.
+- `status`: the notification with which the server tells the health of its analysis and
+  whether it is at rest. Without it the status bar follows the progress it reports. A
+  `reload_request` needs it, because it is sent at rest.
+- `formatting_hint`: why formatting failed or was answered with `null`, and what the user
+  can do. Without it `null` means that nothing is to change.
+- `go_to_command`: the command in the hover's `actions` that leads to a type.
+- `documented_item`: the item that a web address in the documentation describes, with the
+  `workspace/symbol` parameters that find it. The link then opens the source.
+
 The Language Servers module starts, synchronizes, stops and restarts the
 server, shows its diagnostics in the editor and Problems, and runs Go to
 Definition, Find References, Document Symbols, completion, signature help,

@@ -54,10 +54,11 @@ use serde_json::Value;
 
 use crate::{
     ServerProcess, ServerSpec,
-    connection::{AnalyzerHealth, AnalyzerStatus, Ended, Event, Outgoing, Refused, short_text},
+    connection::{Ended, Event, Outgoing, Refused, short_text},
     roots::FindFolders,
     text::{self, Encoding},
     window::{
+        AnalysisHealth, AnalysisStatus, DocumentedItemOf, FormattingHint, StatusNotification,
         connection::Connection,
         edits::{Known, KnownDocument},
         progress::Progress,
@@ -383,7 +384,7 @@ struct Server {
     /// Last interactive timeout on this process, with the time it was reported.
     timeout: Option<(Instant, String)>,
     progress: Progress,
-    analyzer_status: Option<AnalyzerStatus>,
+    analysis_status: Option<AnalysisStatus>,
     /// Whether the workspace changed since the process was asked to read it.
     reload_wanted: bool,
     /// Counts transitions from idle to active work within this process.
@@ -477,8 +478,7 @@ impl Server {
             crate::window::assist::replace::METHOD => (caps.experimental.as_ref())
                 .is_some_and(|caps| caps.get("ssr") == Some(&true.into())),
             SemanticTokensFullRequest::METHOD => {
-                self.spec.has_semantic_colors()
-                    && crate::window::semantic::full_options(caps).is_some()
+                crate::window::semantic::full_options(caps).is_some()
             }
             GotoDefinition::METHOD => matches!(
                 caps.definition_provider,
@@ -778,25 +778,24 @@ impl Server {
         }
     }
 
-    fn analyzer_issue(&self) -> Option<(bool, String)> {
-        let status = self.analyzer_status.as_ref()?;
+    fn analysis_issue(&self) -> Option<(bool, String)> {
+        let status = self.analysis_status.as_ref()?;
         let (fatal, fallback) = match status.health {
-            AnalyzerHealth::Ok => return None,
-            AnalyzerHealth::Warning => (false, "Rust analysis is partially available"),
-            AnalyzerHealth::Error => (true, "Rust analysis is unavailable"),
+            AnalysisHealth::Ok => return None,
+            AnalysisHealth::Warning => (false, "analysis is partially available"),
+            AnalysisHealth::Error => (true, "analysis is unavailable"),
         };
-        Some((
-            fatal,
-            status.message.clone().unwrap_or_else(|| fallback.into()),
-        ))
+        let message = (status.message.clone())
+            .unwrap_or_else(|| format!("{} {fallback}", self.spec.language_title));
+        Some((fatal, message))
     }
 
     fn indexing(&self) -> bool {
         self.progress.is_active()
             || self
-                .analyzer_status
+                .analysis_status
                 .as_ref()
-                .is_some_and(|status| !status.quiescent)
+                .is_some_and(|status| !status.is_at_rest)
     }
 
     fn not_ready(&self) -> RequestError {
@@ -842,6 +841,11 @@ struct Tracked {
 }
 
 impl Tracked {
+    /// What is registered for the server that may handle it.
+    fn spec(&self) -> Option<&Rc<ServerSpec>> {
+        (self.candidate.as_ref().map(|candidate| &candidate.spec)).or(self.sought.as_ref())
+    }
+
     /// Whether it is still to be found out where the document belongs.
     fn is_pending(&self, roots: &Roots) -> bool {
         self.sought.is_some() && !self.is_placed
@@ -928,14 +932,14 @@ impl State {
     }
 
     /// Asks a server to read its workspace again, if that is wanted and it is at
-    /// rest. While it is still reading, rust-analyzer would drop what it has yet
-    /// to do for the request and miss crates from then on. It says by its
+    /// rest. While it is still reading, a server may drop what it has yet to do for
+    /// the request and miss parts of the workspace from then on. It says by its
     /// progress when it reads, so nothing waits for the answer. Returns whether
     /// it was asked.
     fn reload_at_rest(&mut self, index: usize, output: &OutputLog) -> bool {
         let server = &self.servers[index];
-        let status = server.analyzer_status.as_ref();
-        let due = server.reload_wanted && status.is_some_and(|status| status.quiescent);
+        let status = server.analysis_status.as_ref();
+        let due = server.reload_wanted && status.is_some_and(|status| status.is_at_rest);
         let Some(method) = server.spec.reload_request.filter(|_| due) else {
             return false;
         };
@@ -951,8 +955,8 @@ impl State {
     }
 
     /// Closes the documents of a server, so that the next synchronization opens
-    /// them again. At the end of its indexing, rust-analyzer drops the search
-    /// for problems that is under way. It does not repeat that before the next
+    /// them again. At the end of its indexing, a server may drop the search
+    /// for problems that is under way, and not repeat that before the next
     /// edit, except for documents that are opened.
     fn reopen_documents(&mut self, index: usize, output: &OutputLog) {
         let generation = self.servers[index].generation;
@@ -1123,6 +1127,19 @@ impl LanguageServers {
         };
         spec.process = spec.process.map(guarded);
         spec.workspace_command = spec.workspace_command.map(guarded);
+        spec.status = spec.status.map(|StatusNotification { method, read }| {
+            let adapter = adapter.clone();
+            let read = Rc::new(move |params| adapter.call(|| read(params)).ok().flatten());
+            StatusNotification { method, read }
+        });
+        spec.formatting_hint = spec.formatting_hint.map(|hint| -> FormattingHint {
+            let adapter = adapter.clone();
+            Rc::new(move |answer| adapter.call(|| hint(answer)).ok().flatten())
+        });
+        spec.documented_item = spec.documented_item.map(|item| -> DocumentedItemOf {
+            let adapter = adapter.clone();
+            Rc::new(move |address| adapter.call(|| item(address)).ok().flatten())
+        });
         let name = spec.name.clone();
         self.specs.register(cx, &name, Rc::new(spec))
     }
@@ -1200,13 +1217,24 @@ impl LanguageServers {
                     Some(String::new())
                 };
                 if let Some(name) = name {
+                    let of_document = tracked.and_then(Tracked::spec);
                     if pending {
+                        let language = of_document
+                            .map(|spec| format!("{} ", spec.language_title))
+                            .unwrap_or_default();
                         let mut label =
-                            StatusLabel::new(format!("{name}Discovering Rust workspace"));
+                            StatusLabel::new(format!("{name}Discovering {language}workspace"));
                         label.progress = Some(StatusProgress::Unknown);
                         label
                     } else {
-                        quiet(StatusLabel::new(format!("{name}Rust analysis idle")))
+                        let of_project = (projects.first())
+                            .and_then(|(root, _)| state.project_servers.get(root))
+                            .and_then(|server| self.specs().find(|spec| spec.name == *server));
+                        let analysis = (of_project.as_ref().or(of_document))
+                            .map_or("Analysis".into(), |spec| {
+                                format!("{} analysis", spec.language_title)
+                            });
+                        quiet(StatusLabel::new(format!("{name}{analysis} idle")))
                     }
                 } else {
                     return background.map(|server| Self::server_label(&projects, server));
@@ -1255,12 +1283,12 @@ impl LanguageServers {
                 }
                 None if server.indexing() => {
                     progress = Some(StatusProgress::Unknown);
-                    "Indexing Rust".into()
+                    format!("Indexing {}", server.spec.language_title)
                 }
                 None => "Analysis ready".into(),
             },
         };
-        if let Some((fatal, message)) = server.analyzer_issue() {
+        if let Some((fatal, message)) = server.analysis_issue() {
             let (health, level) = if fatal {
                 ("Analysis unavailable", Severity::Error)
             } else {
@@ -1275,7 +1303,7 @@ impl LanguageServers {
             };
         } else if details.is_empty()
             && let Some(message) = server
-                .analyzer_status
+                .analysis_status
                 .as_ref()
                 .and_then(|status| status.message.clone())
         {
@@ -1354,14 +1382,14 @@ impl LanguageServers {
             .map(|(index, server)| ServerStatus {
                 name: server.spec.name.clone(),
                 root: server.root.clone(),
-                state: match server.analyzer_issue() {
+                state: match server.analysis_issue() {
                     Some((true, reason)) if server.state == ServerState::Ready => {
                         ServerState::Failed(reason)
                     }
                     _ => server.status(),
                 },
                 warning: server
-                    .analyzer_issue()
+                    .analysis_issue()
                     .and_then(|(fatal, reason)| (!fatal).then_some(reason)),
                 documents: if server.stopping {
                     0
@@ -2435,14 +2463,19 @@ impl LanguageServers {
                         server.note_work();
                     }
                 }
-                Event::AnalyzerStatus(status) => {
+                Event::Status(params) => {
+                    let read = server.spec.status.as_ref().map(|status| &status.read);
+                    let Some(mut status) = read.and_then(|read| read(params)) else {
+                        return;
+                    };
+                    status.message = status.message.as_deref().map(short_text);
                     server.record(&format!(
-                        "Analysis health: {:?}, quiescent: {}",
-                        status.health, status.quiescent
+                        "Analysis health: {:?}, at rest: {}",
+                        status.health, status.is_at_rest
                     ));
-                    let is_at_rest = status.quiescent;
-                    let before = server.analyzer_status.replace(status);
-                    came_to_rest = is_at_rest && !before.is_some_and(|before| before.quiescent);
+                    let is_at_rest = status.is_at_rest;
+                    let before = server.analysis_status.replace(status);
+                    came_to_rest = is_at_rest && !before.is_some_and(|before| before.is_at_rest);
                 }
                 Event::SemanticRefresh => server.semantic_refreshes += 1,
                 Event::Trace(text) => server.record(&text),
@@ -2836,6 +2869,15 @@ impl LanguageServers {
         self.spec_for(&session.path(), &session.text())
     }
 
+    /// The same for the document with this id, while it is open.
+    pub(crate) fn spec_of_document(
+        &self,
+        shell: &Shell,
+        document: DocumentId,
+    ) -> Option<(Rc<ServerSpec>, &'static str)> {
+        self.spec_of(&session_of(shell, document)?)
+    }
+
     /// Reuses or starts the server for this adapter and resolved root.
     /// Returns none while a closed project's process is still being reaped.
     fn route(
@@ -2875,7 +2917,7 @@ impl LanguageServers {
             overlay: None,
             timeout: None,
             progress: Progress::default(),
-            analyzer_status: None,
+            analysis_status: None,
             reload_wanted: false,
             analysis_cycle: 0,
             semantic_refreshes: 0,
@@ -3073,7 +3115,12 @@ fn start(state: &mut State, index: usize, host: &Host, output: &OutputLog) {
     let initialize = lsp_server::Request::new(
         id.clone(),
         Initialize::METHOD.into(),
-        initialize_params(&server.root, root_uri, server.options.clone()),
+        initialize_params(
+            &server.root,
+            root_uri,
+            server.options.clone(),
+            &server.spec.experimental_capabilities,
+        ),
     );
     server.launch = Some(process.clone());
     let process = match process {
@@ -3083,7 +3130,8 @@ fn start(state: &mut State, index: usize, host: &Host, output: &OutputLog) {
             return;
         }
     };
-    let connection = Connection::start(host, process, initialize, move |told, cx| {
+    let status = server.spec.status.as_ref().map(|status| status.method);
+    let connection = Connection::start(host, process, initialize, status, move |told, cx| {
         if let Some(servers) = cx.services.get::<LanguageServers>() {
             servers.handle(generation, told, cx);
         }
@@ -3103,7 +3151,7 @@ fn stop(server: &mut Server, reason: &str) -> Vec<Finished> {
         server.stopping = true;
     }
     server.progress = Progress::default();
-    server.analyzer_status = None;
+    server.analysis_status = None;
     server.reload_wanted = false;
     server.observer_wake = None;
     server.timeout = None;
@@ -3360,7 +3408,12 @@ fn request_deadline(server: &mut Server, shell: &mut Shell) -> Vec<Finished> {
     replies
 }
 
-fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializeParams {
+fn initialize_params(
+    root: &Path,
+    root_uri: Uri,
+    options: Value,
+    experimental: &Value,
+) -> InitializeParams {
     let name = folder_name(root);
     InitializeParams {
         workspace_folders: Some(vec![WorkspaceFolder {
@@ -3370,14 +3423,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
         initialization_options: Some(options),
         trace: Some(lsp_types::TraceValue::Messages),
         capabilities: ClientCapabilities {
-            experimental: Some(serde_json::json!({
-                "serverStatusNotification": true,
-                // rust-analyzer names the types that an item mentions, and says
-                // what to fill in after a code action.
-                "hoverActions": true,
-                "snippetTextEdit": true,
-                "commands": { "commands": [crate::window::documentation::GO_TO] },
-            })),
+            experimental: Some(experimental.clone()).filter(|value| !value.is_null()),
             window: Some(lsp_types::WindowClientCapabilities {
                 work_done_progress: Some(true),
                 ..Default::default()
@@ -3448,7 +3494,7 @@ fn initialize_params(root: &Path, root_uri: Uri, options: Value) -> InitializePa
                             MarkupKind::PlainText,
                         ]),
                         resolve_support: Some(CompletionItemCapabilityResolveSupport {
-                            // rust-analyzer only advertises resolve if documentation
+                            // Some servers only advertise resolve if documentation
                             // or detail can also be deferred.
                             properties: vec!["additionalTextEdits".into(), "documentation".into()],
                         }),

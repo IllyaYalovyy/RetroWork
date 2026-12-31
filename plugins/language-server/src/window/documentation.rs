@@ -26,13 +26,14 @@ use retrowork_platform::{
 use ropey::Rope;
 use serde_json::{Value, json};
 
-pub(crate) use self::page::GO_TO;
-use self::page::{Item, Page};
+use self::page::Page;
 pub(crate) use self::page::{document, fenced};
 use crate::{
     COMMAND_DOCUMENTATION, COMMAND_PIN_DOCUMENTATION, COMMAND_SIGNATURE, LanguageServers,
     MENU_CODE, RequestError, RequestHandle, VIEW_DOCUMENTATION as VIEW, text,
-    window::{CONTEXT_CODE_ORDER, navigation::served, servers::path_of, source::Source},
+    window::{
+        CONTEXT_CODE_ORDER, DocumentedItem, navigation::served, servers::path_of, source::Source,
+    },
 };
 
 /// How long the caret rests before the server is asked about its place.
@@ -349,13 +350,6 @@ fn answered(
     state.answer = Some(Answer { place, page });
 }
 
-/// The name that code of the source at `path` has in a block of Markdown.
-pub(crate) fn language(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
-    (path.extension())
-        .map(|extension| extension.to_string_lossy())
-        .unwrap_or_default()
-}
-
 /// What to show for the answers about `place`.
 fn explain(
     place: &Place,
@@ -371,8 +365,11 @@ fn explain(
         _ => signature,
     };
     let in_call = !signature.is_null();
-    let language = language(&place.source.path);
-    let Some(Page { owner, text, word }) = page::page(hover, signature, &language)? else {
+    let (language, go_to) = (servers.spec_of_document(shell, place.source.document))
+        .map_or(("", None), |(spec, language)| {
+            (language, spec.go_to_command)
+        });
+    let Some(Page { owner, text, word }) = page::page(hover, signature, language, go_to)? else {
         return Err(NOTHING.into());
     };
     let word = word
@@ -541,8 +538,7 @@ fn hint(text: &str) -> ViewContent {
 
 impl Documentation {
     /// Follows a link of the text: to a place in the editor, to the source of
-    /// the item that a page of generated documentation describes, or else to
-    /// the web page in the browser.
+    /// the item that a web page describes, or else to the page in the browser.
     fn open(&self, link: &str, cx: &mut CommandContext<'_>) -> Result<(), CommandError> {
         let unknown = || CommandError::failed(format!("This link cannot be opened: {link}"));
         let address = url::Url::parse(link).map_err(|_| unknown())?;
@@ -556,9 +552,7 @@ impl Documentation {
                 Ok(())
             }
             "http" | "https" => {
-                let sought = Item::on_page(&address)
-                    .is_some_and(|item| self.find(item, address.clone(), cx.shell).is_ok());
-                if !sought {
+                if self.find(&address, cx.shell).is_err() {
                     cx.shell.ask_desktop(DesktopRequest::Browse(address.into()));
                 }
                 Ok(())
@@ -576,39 +570,38 @@ impl Documentation {
         retrowork_editor::open_source(shell, path, text::point(None, position, encoding));
     }
 
-    /// Looks for the source of `item`. Opens it in the editor, or `address` in
-    /// the browser if the server does not know the item.
-    fn find(&self, item: Item, address: url::Url, shell: &Shell) -> Result<(), RequestError> {
+    /// Looks for the source of the item that the page at `address` describes. Opens it
+    /// in the editor, or the page in the browser if the server does not know the item.
+    fn find(&self, address: &url::Url, shell: &Shell) -> Result<(), RequestError> {
         let document = (self.state.borrow().answer.as_ref())
             .map(|answer| answer.place.source.document)
             .ok_or(RequestError::NotServed)?;
-        // A member is found by its own name, everything else by its path.
-        let query = match &item.member {
-            Some(member) => member.clone(),
-            None => format!("::{}", item.path),
-        };
+        let DocumentedItem {
+            search,
+            name,
+            container,
+        } = (self.servers.spec_of_document(shell, document))
+            .and_then(|(spec, _)| spec.documented_item.as_ref()?(address))
+            .ok_or(RequestError::NotServed)?;
+        let address = address.to_string();
         let encoding = self.servers.encoding(document);
         self.servers.request(
             shell,
             document,
             WorkspaceSymbolRequest::METHOD,
-            |_| {
-                json!({
-                    "query": query,
-                    "searchScope": "workspaceAndDependencies",
-                    "searchKind": "allSymbols",
-                })
-            },
+            |_| search,
             move |result, cx| {
                 let place = (result.ok())
                     .and_then(|value| serde_json::from_value(value).ok())
-                    .and_then(|symbols: Vec<SymbolInformation>| found(&symbols, &item));
+                    .and_then(|symbols: Vec<SymbolInformation>| {
+                        found(&symbols, &name, container.as_deref())
+                    });
                 match place {
                     Some((path, position)) => {
                         let point = text::point(None, position, encoding);
                         retrowork_editor::open_source(cx.shell, &path, point);
                     }
-                    None => (cx.shell).ask_desktop(DesktopRequest::Browse(address.into())),
+                    None => (cx.shell).ask_desktop(DesktopRequest::Browse(address)),
                 }
             },
         )?;
@@ -616,13 +609,18 @@ impl Documentation {
     }
 }
 
-/// Where `item` is declared, if one of `symbols` is certainly that item.
-fn found(symbols: &[SymbolInformation], item: &Item) -> Option<(std::path::PathBuf, Position)> {
+/// Where the item `name` is declared, if one of `symbols` is certainly that item. Only
+/// members have a known `container`.
+fn found(
+    symbols: &[SymbolInformation],
+    name: &str,
+    container: Option<&str>,
+) -> Option<(std::path::PathBuf, Position)> {
     let mut matching = symbols.iter().filter(|symbol| {
         // The type of an implementation comes with its parameters.
-        let container =
+        let named =
             (symbol.container_name.as_deref()).map(|name| name.split('<').next().unwrap_or(name));
-        symbol.name == item.name() && (item.member.is_none() || container == Some(item.owner()))
+        symbol.name == name && (container.is_none() || container == named)
     });
     let symbol = matching.next()?;
     let location = &symbol.location;

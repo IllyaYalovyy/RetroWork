@@ -51,6 +51,7 @@ impl Module for MissingServer {
                 workspace_command: None,
                 reload_request: None,
                 name: MISSING.into(),
+                language_title: "Fake".into(),
                 languages: vec!["fake".into()],
                 program: "/nonexistent/retrowork-language-server".into(),
                 args: Vec::new(),
@@ -59,6 +60,11 @@ impl Module for MissingServer {
                 start_timeout: Duration::from_secs(5),
                 first_answer_timeout: Duration::from_secs(5),
                 install_hint: "Install it first.".into(),
+                experimental_capabilities: serde_json::Value::Null,
+                status: None,
+                formatting_hint: None,
+                go_to_command: None,
+                documented_item: None,
             },
         )
     }

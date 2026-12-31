@@ -1,4 +1,4 @@
-//! Full semantic tokens for the active Rust file.
+//! Full semantic tokens for the source in front.
 
 use std::{
     cell::RefCell,
@@ -42,7 +42,7 @@ pub(crate) fn contribute(
     let enabled = cx.setting(SettingDefinition::new(
         "editor.semantic-highlighting",
         true,
-        "Use language server colors in the active Rust editor. Large files use syntax colors.",
+        "Use the colors of the language server in the active editor. Large files use syntax colors.",
     ))?;
     cx.observe_documents(Rc::new(Highlighting {
         enabled,
@@ -143,11 +143,8 @@ impl Highlighting {
         let document = shell.active_document().filter(|_| self.enabled.get())?;
         let session = file_session(document)?;
         let path = session.path();
-        let (spec, _) = self.servers.spec_of(&session)?;
-        if !spec.has_semantic_colors() {
-            return None;
-        }
         let epoch = if session.text().len() > MAX_BYTES {
+            self.servers.check(document.id, METHOD).ok()?;
             Epoch::Large
         } else {
             Epoch::Ready(self.servers.semantic_epoch(document.id).ok()?)

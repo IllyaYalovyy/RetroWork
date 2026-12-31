@@ -7,7 +7,7 @@ use serde_json::json;
 use super::*;
 use crate::window::servers::Answered;
 
-/// Rust-analyzer's request for this.
+/// The request for this, an extension of the protocol.
 pub(crate) const METHOD: &str = "experimental/ssr";
 /// Stands between the old form and the new one.
 const TO: &str = "==>>";

@@ -155,8 +155,8 @@ pub(crate) enum Event {
     Diagnostics(#[serde(with = "retrowork_host::json")] PublishDiagnosticsParams),
     /// A work-done progress update from the server.
     Progress(ProgressParams),
-    /// Rust analysis health and background work state.
-    AnalyzerStatus(AnalyzerStatus),
+    /// The parameters of the notification that [`RunServer::status_method`] names.
+    Status(#[serde(with = "retrowork_host::json")] serde_json::Value),
     /// The server invalidated previously returned semantic tokens.
     SemanticRefresh,
     /// A server log or trace message, cut before delivery.
@@ -177,21 +177,6 @@ pub(crate) enum Ended {
     Exited { reason: String, stderr: Vec<String> },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum AnalyzerHealth {
-    Ok,
-    Warning,
-    Error,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct AnalyzerStatus {
-    pub health: AnalyzerHealth,
-    pub quiescent: bool,
-    pub message: Option<String>,
-}
-
 /// Why [`Connection::send`] did not send a message.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
@@ -210,6 +195,8 @@ pub(crate) struct RunServer {
     /// The first message, which gets the id of the process that runs the server.
     #[serde(with = "retrowork_host::json")]
     pub(crate) initialize: lsp_server::Request,
+    /// The notification with which this server tells how its analysis is doing.
+    pub(crate) status_method: Option<String>,
 }
 
 /// What the window sends to a server.
@@ -230,6 +217,7 @@ impl Work for RunServer {
         let Self {
             spec,
             mut initialize,
+            status_method,
         } = self;
         let (errors, heard) = bounded(STDERR_TAIL_LINES);
         let oldest = heard.clone();
@@ -274,7 +262,12 @@ impl Work for RunServer {
                     return Ended::NotStarted(reason);
                 }
             }
-            let stopped = read_messages(BufReader::new(stdout), &replies, link);
+            let stopped = read_messages(
+                BufReader::new(stdout),
+                &replies,
+                link,
+                status_method.as_deref(),
+            );
             let outcome = process.wait(STOP_GRACE);
             process.kill();
             drop(is_open);
@@ -401,6 +394,7 @@ fn read_messages(
     mut output: impl BufRead,
     replies: &Sender<Message>,
     link: &Link<Order, Event>,
+    status_method: Option<&str>,
 ) -> Option<String> {
     let deliver = |event| {
         link.tell(event);
@@ -443,7 +437,7 @@ fn read_messages(
                 }
             }
             Ok(Some(Message::Notification(notification))) => {
-                if let Some(event) = notification_event(notification) {
+                if let Some(event) = notification_event(notification, status_method) {
                     deliver(event);
                 }
             }
@@ -453,9 +447,10 @@ fn read_messages(
     }
 }
 
-/// The event for a notification the client uses: published diagnostics, or a
-/// `window/showMessage` warning or error. Malformed ones are dropped.
-fn notification_event(notification: Notification) -> Option<Event> {
+/// The event for a notification the client uses: published diagnostics, the
+/// server's own `status_method`, or a `window/showMessage` warning or error.
+/// Malformed ones are dropped.
+fn notification_event(notification: Notification, status_method: Option<&str>) -> Option<Event> {
     if notification.method == PublishDiagnostics::METHOD {
         let params = notification.extract(PublishDiagnostics::METHOD).ok()?;
         return Some(Event::Diagnostics(params));
@@ -467,10 +462,8 @@ fn notification_event(notification: Notification) -> Option<Event> {
         }
         return Some(Event::Progress(params));
     }
-    if notification.method == "experimental/serverStatus" {
-        let mut status: AnalyzerStatus = notification.extract("experimental/serverStatus").ok()?;
-        status.message = status.message.as_deref().map(short_text);
-        return Some(Event::AnalyzerStatus(status));
+    if status_method == Some(notification.method.as_str()) {
+        return Some(Event::Status(notification.params));
     }
     let trace = match notification.method.as_str() {
         LogTrace::METHOD => {
@@ -750,6 +743,7 @@ mod tests {
             let server = RunServer {
                 spec: ProcessSpec::new("cat", folder.path()).args([replies.to_str().unwrap()]),
                 initialize: lsp_server::Request::new(0.into(), "initialize".into(), ()),
+                status_method: None,
             };
             let (tell, told) = unbounded();
             let sink = move |news| tell.send(news).is_ok();
@@ -859,13 +853,11 @@ mod tests {
     #[test]
     fn only_warnings_errors_and_diagnostics_reach_the_client() {
         let message = |typ: MessageType| {
-            notification_event(Notification::new(
-                ShowMessage::METHOD.into(),
-                ShowMessageParams {
-                    typ,
-                    message: "text".into(),
-                },
-            ))
+            let params = ShowMessageParams {
+                typ,
+                message: "text".into(),
+            };
+            notification_event(Notification::new(ShowMessage::METHOD.into(), params), None)
         };
         assert!(matches!(
             message(MessageType::ERROR),
@@ -877,17 +869,17 @@ mod tests {
         ));
         assert!(message(MessageType::INFO).is_none());
         let other = Notification::new("$/progress".into(), ());
-        assert!(notification_event(other).is_none());
+        assert!(notification_event(other, None).is_none());
         let published = Notification::new(
             PublishDiagnostics::METHOD.into(),
             serde_json::json!({ "uri": "file:///a.rs", "version": 2, "diagnostics": [] }),
         );
         assert!(matches!(
-            notification_event(published),
+            notification_event(published, None),
             Some(Event::Diagnostics(params)) if params.version == Some(2)
         ));
         let malformed = Notification::new(PublishDiagnostics::METHOD.into(), ());
-        assert!(notification_event(malformed).is_none());
+        assert!(notification_event(malformed, None).is_none());
     }
 
     #[test]

@@ -668,15 +668,16 @@ impl Assist {
             };
             let document = list.asked.spot.document;
             let entry = &list.items[index];
-            let language = documentation::language(&list.asked.spot.path);
+            let language = (self.servers.spec_of_document(cx.shell, document))
+                .map_or("", |(_, language)| language);
             let resolves = !entry.resolved
                 && (self.servers)
                     .check(document, ResolveCompletionItem::METHOD)
                     .is_ok();
             if !resolves {
-                return describe(cx.shell, &entry.description(&language));
+                return describe(cx.shell, &entry.description(language));
             }
-            (document, index, entry.raw.clone(), language.into_owned())
+            (document, index, entry.raw.clone(), language)
         };
         let this = Rc::clone(self);
         let request = self.servers.request(
@@ -701,7 +702,7 @@ impl Assist {
                         entry.item = item;
                         entry.resolved = true;
                     }
-                    entry.description(&language)
+                    entry.description(language)
                 };
                 describe(cx.shell, &description);
             },

@@ -31,7 +31,7 @@ use crate::{
 
 pub(crate) const OVERLAY_VERSION: i32 = 0;
 /// What a server wants to change in files. `lsp-types` has no edits whose new
-/// text is a snippet, which rust-analyzer sends to clients that know them.
+/// text is a snippet, which some servers send to clients that know them.
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkspaceEdit {

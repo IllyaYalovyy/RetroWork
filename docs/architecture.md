@@ -2196,8 +2196,13 @@ arrows, scrollbars and the padding of fields in the library do not grow.
 `plugins/language-server` (module `retrowork.language-server`) is the
 language-independent client. Adapter modules depend on it and register a
 `ServerSpec` with the `LanguageServers` service: name, the names of its languages,
-program and arguments, initialization options, `ServerRoots`,
-a start timeout and an install hint. The roots are two functions, which run beside
+the title of the language for status texts, program and arguments, initialization
+options, `ServerRoots`, a start timeout and an install hint. What only one server does
+is in the spec, too: the experimental capabilities it is told, the notification about
+the state of its analysis, why it did not format, the command of its links to types,
+and which item a web page in its documentation describes. The client itself treats
+all servers alike. For rust-analyzer these are in
+`plugins/rust/src/window/analyzer.rs`. The roots are two functions, which run beside
 the files: one finds the candidate folder of a file, and an optional one finds the
 workspace of a candidate. The crate of a module shares them with
 `share_roots` in its function `works`.
@@ -2527,9 +2532,10 @@ its workspace has to be read again first.
 
 ### Semantic highlighting
 
-The Language Servers module observes the active Rust document after
-synchronization. It asks for full semantic tokens after 180 ms of quiet,
-using the server's negotiated legend and column encoding. The observer
+The Language Servers module observes the active document after
+synchronization. When the server offers full semantic tokens, it asks for them
+after 180 ms of quiet, using the server's negotiated legend and column encoding.
+The observer
 keeps one request or result and withdraws it when the active tab, path,
 revision or analysis epoch changes. Semantic refresh requests invalidate
 only semantic colors. A reply must match the synchronized document and

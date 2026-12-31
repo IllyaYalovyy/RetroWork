@@ -25,12 +25,12 @@ pub(super) struct Page {
 struct Hover {
     contents: HoverContents,
     range: Option<Range>,
-    /// rust-analyzer's offers beside the text.
+    /// What some servers offer beside the text.
     #[serde(default)]
     actions: Vec<Offers>,
 }
 
-/// A group of commands rust-analyzer offers for an item.
+/// A group of commands that a server offers for an item.
 #[derive(Deserialize)]
 struct Offers {
     commands: Vec<Offer>,
@@ -44,13 +44,10 @@ struct Offer {
     arguments: Vec<Value>,
 }
 
-/// The offer to go to a type that the item mentions.
-pub(crate) const GO_TO: &str = "rust-analyzer.gotoLocation";
-
 impl Offer {
-    /// A link to the place this offer goes to; `None` if it does something else.
-    fn link(self) -> Option<String> {
-        if self.command != GO_TO {
+    /// A link to the place this offer goes to; `None` if its command is not `go_to`.
+    fn link(self, go_to: Option<&str>) -> Option<String> {
+        if go_to != Some(self.command.as_str()) {
             return None;
         }
         let place = self.arguments.into_iter().next()?;
@@ -77,9 +74,14 @@ pub(super) fn linked_position(fragment: &str) -> Option<Position> {
     Some(Position::new(line.parse().ok()?, character.parse().ok()?))
 }
 
-/// The page for the answers about a place, with code in `language`. `None` if
-/// neither says anything.
-pub(super) fn page(hover: Value, signature: Value, language: &str) -> Result<Option<Page>, String> {
+/// The page for the answers about a place, with code in `language` and links for
+/// what the command `go_to` leads to. `None` if neither answer says anything.
+pub(super) fn page(
+    hover: Value,
+    signature: Value,
+    language: &str,
+    go_to: Option<&str>,
+) -> Result<Option<Page>, String> {
     let hover: Option<Hover> = read(hover)?;
     let help: Option<SignatureHelp> = read(signature)?;
     let mut page = Page::default();
@@ -87,10 +89,10 @@ pub(super) fn page(hover: Value, signature: Value, language: &str) -> Result<Opt
     if let Some(hover) = hover {
         let links: Vec<_> = (hover.actions.into_iter())
             .flat_map(|offers| offers.commands)
-            .filter_map(Offer::link)
+            .filter_map(|offer| offer.link(go_to))
             .collect();
         let text = contents(hover.contents);
-        let (owner, text) = split_owner(&text);
+        let (owner, text) = split_owner(&text, language);
         owner.clone_into(&mut page.owner);
         page.word = hover.range;
         said = with_links(text, &links);
@@ -140,19 +142,19 @@ pub(crate) fn fenced(code: &str, language: &str) -> String {
 }
 
 /// Splits the module or type an item belongs to from the text about it.
-/// rust-analyzer puts it in a block of code of its own above that of the item.
-fn split_owner(text: &str) -> (&str, &str) {
-    const RUST: &str = "```rust\n";
+/// Some servers put it in a block of code of its own above that of the item.
+fn split_owner<'a>(text: &'a str, language: &str) -> (&'a str, &'a str) {
+    let code = format!("```{language}\n");
     let text = text.trim();
     let split = text
-        .strip_prefix(RUST)
+        .strip_prefix(&code)
         .and_then(|rest| rest.split_once("\n```"));
     let Some((owner, rest)) = split else {
         return ("", text);
     };
     let rest = rest.trim_start();
     let is_path = (owner.chars()).all(|letter| letter.is_alphanumeric() || "_:".contains(letter));
-    if is_path && rest.starts_with(RUST) {
+    if is_path && rest.starts_with(&code) {
         (owner, rest)
     } else {
         ("", text)
@@ -222,69 +224,18 @@ pub(crate) fn document(documentation: Documentation) -> String {
     }
 }
 
-/// An item that a page of generated Rust documentation describes.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct Item {
-    /// The path of the item, or of the type it belongs to: `core::option::Option`.
-    pub(super) path: String,
-    /// The method, field or variant of that type: `map_or`.
-    pub(super) member: Option<String>,
-}
-
-impl Item {
-    /// The item that the web page at `address` describes, for example
-    /// `https://docs.rs/app/1.0.0/app/shapes/struct.Circle.html#method.area`.
-    pub(super) fn on_page(address: &url::Url) -> Option<Self> {
-        let mut segments: Vec<_> = address.path_segments()?.collect();
-        // The crate and its version, or the channel of the standard library.
-        let skipped = match address.host_str()? {
-            "docs.rs" => 2,
-            "doc.rust-lang.org" => 1,
-            _ => return None,
-        };
-        let page = segments.pop()?;
-        let mut path: Vec<_> = segments.into_iter().skip(skipped).collect();
-        if path.is_empty() {
-            return None;
-        }
-        if page != "index.html" {
-            let (_kind, name) = page.strip_suffix(".html")?.split_once('.')?;
-            path.push(name);
-        }
-        let member = (address.fragment())
-            .and_then(|fragment| fragment.split_once('.'))
-            .filter(|(kind, _)| {
-                matches!(
-                    *kind,
-                    "method" | "tymethod" | "variant" | "structfield" | "associatedconstant"
-                )
-            })
-            .map(|(_, name)| name.to_owned());
-        Some(Self {
-            path: path.join("::"),
-            member,
-        })
-    }
-
-    /// The name to search for: the member, or else the item itself.
-    pub(super) fn name(&self) -> &str {
-        self.member.as_deref().unwrap_or_else(|| self.owner())
-    }
-
-    /// The last name of the path.
-    pub(super) fn owner(&self) -> &str {
-        (self.path.rsplit("::").next()).unwrap_or(&self.path)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
 
+    const GO_TO: &str = "fake.goTo";
+
     fn text(hover: Value, signature: Value) -> Page {
-        page(hover, signature, "rs").unwrap().unwrap()
+        page(hover, signature, "rust", Some(GO_TO))
+            .unwrap()
+            .unwrap()
     }
 
     #[test]
@@ -300,7 +251,7 @@ mod tests {
                         "targetRange": {"start": {"line": 4, "character": 0}, "end": {"line": 9, "character": 1}},
                         "targetSelectionRange": {"start": {"line": 5, "character": 11}, "end": {"line": 5, "character": 17}},
                     }]},
-                    {"title": "Run", "command": "rust-analyzer.runSingle"},
+                    {"title": "Run", "command": "fake.run"},
                 ]}],
             }),
             Value::Null,
@@ -329,18 +280,18 @@ mod tests {
         });
         assert_eq!(
             text(Value::Null, call.clone()).text,
-            "```rs\nfn area(width: u32, height: u32) -> u32\n```\n\n\
+            "```rust\nfn area(width: u32, height: u32) -> u32\n```\n\n\
              **`height: u32`** · 2 of 2\n\n---\n\nMultiplies *both*."
         );
         // On an argument, what the argument is follows instead.
         let hover = json!({"contents": {"kind": "plaintext", "value": "let size: u32 * 2"}});
         assert_eq!(
             text(hover, call).text,
-            "```rs\nfn area(width: u32, height: u32) -> u32\n```\n\n\
+            "```rust\nfn area(width: u32, height: u32) -> u32\n```\n\n\
              **`height: u32`** · 2 of 2\n\n---\n\nlet size\\: u32 \\* 2"
         );
-        assert_eq!(page(Value::Null, Value::Null, "rs"), Ok(None));
-        assert!(page(json!(7), Value::Null, "rs").is_err());
+        assert_eq!(page(Value::Null, Value::Null, "rust", None), Ok(None));
+        assert!(page(json!(7), Value::Null, "rust", None).is_err());
     }
 
     #[test]
@@ -355,33 +306,5 @@ mod tests {
             assert_eq!(called(&answer), name, "{label}");
         }
         assert_eq!(called(&Value::Null), None);
-    }
-
-    #[test]
-    fn pages_of_generated_documentation_name_their_item() {
-        let item = |address: &str| {
-            let item = Item::on_page(&address.parse().unwrap())?;
-            Some((item.path, item.member))
-        };
-        let named = |path: &str, member: Option<&str>| Some((path.into(), member.map(Into::into)));
-        assert_eq!(
-            item("https://docs.rs/app/0.1.0/app/shapes/struct.Circle.html"),
-            named("app::shapes::Circle", None)
-        );
-        assert_eq!(
-            item("https://doc.rust-lang.org/stable/core/option/enum.Option.html#variant.None"),
-            named("core::option::Option", Some("None"))
-        );
-        assert_eq!(
-            item("https://docs.rs/app/0.1.0/app/shapes/index.html#examples"),
-            named("app::shapes", None)
-        );
-        for elsewhere in [
-            "https://crates.io/keywords/hasher",
-            "https://docs.rs/app",
-            "https://doc.rust-lang.org/book/ch01-00-getting-started.html",
-        ] {
-            assert_eq!(item(elsewhere), None, "{elsewhere}");
-        }
     }
 }

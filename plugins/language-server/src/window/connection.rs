@@ -24,15 +24,21 @@ pub(crate) struct Connection {
 
 impl Connection {
     /// Starts `spec` with `initialize` as its first message. `told` hears what the server
-    /// says, and at the end what became of it.
+    /// says, also with the notification `status_method`, and at the end what became of it.
     pub(crate) fn start(
         host: &Host,
         spec: ProcessSpec,
         initialize: lsp_server::Request,
+        status_method: Option<&str>,
         told: impl FnMut(Told<Event, Ended>, &mut CommandContext<'_>) + 'static,
     ) -> Self {
+        let server = RunServer {
+            spec,
+            initialize,
+            status_method: status_method.map(str::to_owned),
+        };
         Self {
-            running: host.start(RunServer { spec, initialize }, told),
+            running: host.start(server, told),
             unread: Cell::new(0),
         }
     }

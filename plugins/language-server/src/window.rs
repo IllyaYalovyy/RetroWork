@@ -36,7 +36,7 @@ use retrowork_platform::{
     ActivationContext, ActivationError, CommandContext, CommandDefinition, CommandError, CommandId,
     Dependency, MenuContext, MenuId, Module, ModuleManifest, Shell, SourceDefinition, StatusAction,
     TableColumn, TableModel, TableRow, Tone, ViewContent, ViewEvent, ViewId, ViewLocation,
-    ViewProvider, core::MENU_TOOLS, counted,
+    ViewProvider, core::MENU_TOOLS, counted, document_session::Diagnostic,
 };
 use semver::Version;
 use serde_json::Value;
@@ -162,13 +162,79 @@ pub type ServerProcess = Rc<dyn Fn(&Path) -> Option<Result<ProcessSpec, String>>
 /// Configures a server from its workspace and the resolved launch, if available.
 pub type ServerOptions = Rc<dyn Fn(&Path, Option<&ProcessSpec>) -> Value>;
 
-/// How to run and configure a language server, registered by an adapter.
+/// What a server says about its own analysis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnalysisStatus {
+    /// How much of the analysis works.
+    pub health: AnalysisHealth,
+    /// Whether no work is left in the background.
+    pub is_at_rest: bool,
+    /// The reason for the health, or what else the user should know.
+    pub message: Option<String>,
+}
+
+/// How much of a server's analysis works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisHealth {
+    /// All of it.
+    Ok,
+    /// Some answers are missing or incomplete.
+    Warning,
+    /// None of it.
+    Error,
+}
+
+/// A notification of one server, outside the protocol, that tells how its analysis is doing.
+pub struct StatusNotification {
+    /// The method of the notification.
+    pub method: &'static str,
+    /// Reads the parameters. `None` drops the notification.
+    pub read: Rc<dyn Fn(Value) -> Option<AnalysisStatus>>,
+}
+
+/// An answer to a request for formatting that brought no edits.
+pub enum Unformatted<'a> {
+    /// The request failed with this reason.
+    Failed(&'a str),
+    /// The server answered `null`. The protocol means by it that nothing is to change.
+    Null {
+        /// Whether only the selection was to be formatted.
+        selection: bool,
+        /// What the analysis found in the text.
+        problems: &'a [Diagnostic],
+    },
+}
+
+/// Says why text was not formatted and what the user can do. For `None`, a failure is
+/// shown with its own reason, and `null` counts as nothing to change.
+pub type FormattingHint = Rc<dyn Fn(Unformatted<'_>) -> Option<String>>;
+
+/// An item of the code that a web page describes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DocumentedItem {
+    /// The parameters of the `workspace/symbol` request that finds it.
+    pub search: Value,
+    /// Its name in the answer to that request.
+    pub name: String,
+    /// The name of the type that it is a member of, without type parameters.
+    pub container: Option<String>,
+}
+
+/// Names the item that the web page at an address describes, if it is known to describe one.
+pub type DocumentedItemOf = Rc<dyn Fn(&url::Url) -> Option<DocumentedItem>>;
+
+/// How to run and configure a language server, registered by an adapter. What only one
+/// server does or means is said here as well, so that this module treats all alike.
 pub struct ServerSpec {
     /// Shown to the user and unique among registered servers, such as
-    /// `rust-analyzer`.
+    /// `clangd`.
     pub name: String,
+    /// What the user calls the analysed language, such as `C++`. Texts about the state of
+    /// the analysis name it.
+    pub language_title: String,
     /// The names of the [`SourceLanguage`](retrowork_editor::SourceLanguage)s whose files
-    /// the server handles. The server is told the name of its language with each file.
+    /// the server handles. The server is told the name of its language with each file, and
+    /// code in the documentation has that language.
     pub languages: Vec<String>,
     /// The program to run; found on `PATH` unless it is a path.
     pub program: String,
@@ -187,7 +253,8 @@ pub struct ServerSpec {
     /// Selects the command that locates a workspace from a known open project.
     pub workspace_command: Option<ServerProcess>,
     /// The request that makes a running server read its workspace again. A
-    /// server without one is replaced instead.
+    /// server without one is replaced instead. It is sent when [`Self::status`] says that
+    /// the server is at rest.
     pub reload_request: Option<&'static str>,
     /// How long the server may take to answer `initialize`.
     pub start_timeout: Duration,
@@ -197,17 +264,25 @@ pub struct ServerSpec {
     /// Added to the error when the program cannot be started, such as how to
     /// install it.
     pub install_hint: String,
+    /// The extensions of the protocol that the server is told this client knows, as
+    /// `capabilities.experimental` of `initialize`. `null` for none.
+    pub experimental_capabilities: Value,
+    /// How the server tells the state of its analysis, beside the progress that every
+    /// server can report.
+    pub status: Option<StatusNotification>,
+    /// Explains why the server did not format.
+    pub formatting_hint: Option<FormattingHint>,
+    /// The command with which the server offers, beside a documentation, to go to the place
+    /// in its first argument.
+    pub go_to_command: Option<&'static str>,
+    /// Reads the web addresses in the documentation, so that a link opens the source of an
+    /// item instead of the page about it.
+    pub documented_item: Option<DocumentedItemOf>,
 }
 
 impl ServerSpec {
     fn resolves_workspaces(&self) -> bool {
         self.roots.workspace.is_some()
-    }
-
-    /// Whether files of the server get colours by meaning. So far those are only read
-    /// for Rust.
-    fn has_semantic_colors(&self) -> bool {
-        self.languages.iter().any(|language| language == "rust")
     }
 }
 

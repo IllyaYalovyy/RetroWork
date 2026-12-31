@@ -22,15 +22,16 @@ use retrowork_host::{
     work::{Cancellation, Works},
 };
 use retrowork_language_server::{
-    Assist, COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS, COMMAND_COMPLETE, COMMAND_DECLARATION,
-    COMMAND_DEFINITION, COMMAND_DOCUMENTATION, COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION,
-    COMMAND_REFERENCES, COMMAND_RENAME, COMMAND_REPLACE, COMMAND_RESTART, COMMAND_RESTART_SERVER,
-    COMMAND_REVIEW_USES, COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION,
-    COMMAND_TYPES, COMMAND_UNDO_EDIT, COMMAND_WORKSPACE_SYMBOLS, LanguageServerModule,
+    AnalysisHealth, AnalysisStatus, Assist, COMMAND_CALL_HIERARCHY, COMMAND_CODE_ACTIONS,
+    COMMAND_COMPLETE, COMMAND_DECLARATION, COMMAND_DEFINITION, COMMAND_DOCUMENTATION,
+    COMMAND_IMPLEMENTATIONS, COMMAND_PIN_DOCUMENTATION, COMMAND_REFERENCES, COMMAND_RENAME,
+    COMMAND_REPLACE, COMMAND_RESTART, COMMAND_RESTART_SERVER, COMMAND_REVIEW_USES,
+    COMMAND_SIGNATURE, COMMAND_SYMBOLS, COMMAND_TYPE_DEFINITION, COMMAND_TYPES, COMMAND_UNDO_EDIT,
+    COMMAND_WORKSPACE_SYMBOLS, DocumentedItem, FormattingHint, LanguageServerModule,
     LanguageServers, MAX_DIAGNOSTICS, MAX_PENDING_REQUESTS, MAX_RESULTS, RequestError,
-    RequestHandle, ResolvedWorkspace, ServerRoots, ServerSpec, ServerState, VIEW_ASSIST,
-    VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS, VIEW_TYPES, WorkspaceRoot,
-    share_roots,
+    RequestHandle, ResolvedWorkspace, ServerRoots, ServerSpec, ServerState, StatusNotification,
+    Unformatted, VIEW_ASSIST, VIEW_DOCUMENTATION, VIEW_LOCATIONS, VIEW_SERVERS, VIEW_SYMBOLS,
+    VIEW_TYPES, WorkspaceRoot, share_roots,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, ChooserModel, CommandContext, CommandError, CommandId,
@@ -71,6 +72,34 @@ struct FakeAdapter {
     start_timeout: Duration,
     workspace_root: Option<WorkspaceRoot>,
     reload_request: Option<&'static str>,
+    formatting_hint: Option<FormattingHint>,
+}
+
+/// Reads the state of its analysis that the fake server tells.
+fn fake_status(params: Value) -> Option<AnalysisStatus> {
+    Some(AnalysisStatus {
+        health: match params["health"].as_str()? {
+            "warning" => AnalysisHealth::Warning,
+            "error" => AnalysisHealth::Error,
+            _ => AnalysisHealth::Ok,
+        },
+        is_at_rest: params["quiescent"].as_bool()?,
+        message: params["message"].as_str().map(str::to_owned),
+    })
+}
+
+/// The item of a page such as `https://docs.fake/Greeting#greet`.
+fn fake_item(address: &str) -> Option<DocumentedItem> {
+    let page = address.strip_prefix("https://docs.fake/")?;
+    let (name, container) = match page.split_once('#') {
+        Some((container, member)) => (member, Some(container.to_owned())),
+        None => (page, None),
+    };
+    Some(DocumentedItem {
+        search: json!({ "query": format!("fake {name}") }),
+        name: name.into(),
+        container,
+    })
 }
 
 impl FakeAdapter {
@@ -99,10 +128,7 @@ impl Module for FakeAdapter {
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
         let language = SourceLanguage {
             name: self.language,
-            extensions: match self.language {
-                "rust" => &["rs"],
-                _ => &["fake"],
-            },
+            extensions: &["fake"],
             file_names: &["Fakefile"],
             ..SourceLanguage::default()
         };
@@ -115,6 +141,7 @@ impl Module for FakeAdapter {
                 workspace_command: None,
                 reload_request: self.reload_request,
                 name: self.name.into(),
+                language_title: "Fake".into(),
                 languages: vec![self.language.into(), "bash".into()],
                 program: self.program.clone(),
                 args: self.args.clone(),
@@ -128,6 +155,14 @@ impl Module for FakeAdapter {
                 start_timeout: self.start_timeout,
                 first_answer_timeout: retrowork_language_server::REQUEST_TIMEOUT,
                 install_hint: "Install the fake.".into(),
+                experimental_capabilities: json!({ "tellsStatus": true }),
+                status: Some(StatusNotification {
+                    method: "fake/status",
+                    read: Rc::new(fake_status),
+                }),
+                formatting_hint: self.formatting_hint.clone(),
+                go_to_command: Some("fake.goTo"),
+                documented_item: Some(Rc::new(|address| fake_item(address.as_str()))),
             },
         )?;
         if self.workspace_root.is_some() {
@@ -240,6 +275,7 @@ impl Project {
             start_timeout,
             workspace_root: None,
             reload_request: None,
+            formatting_hint: None,
         }
     }
 
@@ -691,7 +727,7 @@ fn server_control(platform: &mut Platform, id: DocumentId, method: &'static str,
 }
 
 #[test]
-fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
+fn explained_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
     use retrowork_editor::COMMAND_SAVE_ALL;
     use retrowork_language_server::{COMMAND_FORMAT_DOCUMENT, COMMAND_FORMAT_SELECTION, VIEW_LOG};
 
@@ -708,7 +744,17 @@ fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
     );
     let flags: Vec<_> = flags.iter().map(String::as_str).collect();
     let adapter = FakeAdapter {
-        name: "rust-analyzer",
+        formatting_hint: Some(Rc::new(|answer| match answer {
+            Unformatted::Failed(reason) => Some(format!("{reason}. Install fakefmt.")),
+            Unformatted::Null {
+                selection,
+                problems,
+            } => Some(match problems.first() {
+                Some(problem) => format!("fakefmt cannot read {}", problem.message),
+                None if selection => "fakefmt cannot format a selection".into(),
+                None => "fakefmt gave no edits".into(),
+            }),
+        })),
         ..project.adapter(FAKE, &flags, Duration::from_secs(8))
     };
     let mut platform = Platform::builder()
@@ -749,14 +795,10 @@ fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
 
     release(&mut platform, &pending[0]);
     let status = platform.shell().status().to_owned();
-    assert!(
-        status.contains("Formatting could not be confirmed"),
-        "{status}"
-    );
-    assert!(status.contains("rustup component add rustfmt"), "{status}");
+    assert!(status.contains("fakefmt gave no edits"), "{status}");
     // The other save remains pending while an error arrives on shared stderr.
     let late = format!(
-        "ERROR rustfmt failed command=cd {:?} captured_stderr=late formatter diagnostic",
+        "ERROR fakefmt failed command=cd {:?} captured_stderr=late formatter diagnostic",
         project.root()
     );
     server_control(&mut platform, main, "fake/stderr", json!({ "text": late }));
@@ -779,9 +821,7 @@ fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
         let report = output(&platform);
         assert!(
             report.lines().any(|line| line.contains(name)
-                && line.contains(
-                    "without formatting: No edits returned. Formatting could not be confirmed."
-                )),
+                && line.contains("without formatting: fakefmt gave no edits")),
             "{report}"
         );
     }
@@ -799,38 +839,22 @@ fn rustfmt_null_replies_keep_concurrent_snapshots_and_late_stderr_separate() {
     run_until(
         &mut platform,
         COMMAND_FORMAT_SELECTION,
-        "Format Selection: No edits returned.",
+        "Format Selection: fakefmt cannot format a selection",
     );
-    assert!(
-        platform
-            .shell()
-            .status()
-            .contains("requires nightly rustfmt")
-    );
-    assert!(
-        platform
-            .shell()
-            .status()
-            .contains("rustup component add rustfmt")
-    );
-    // A syntax error that is known is the likely reason.
-    let details = DiagnosticDetails {
-        code: Some("syntax-error".into()),
-        ..Default::default()
-    };
+    // The adapter knows what the analysis found.
     let error = Diagnostic {
         start: TextPoint::new(1, 7),
         end: TextPoint::new(1, 7),
         severity: Severity::Error,
-        message: "Syntax Error: expected SEMICOLON".into(),
-        source: "rust-analyzer".into(),
-        details: details.into(),
+        message: "line 1".into(),
+        source: "fake".into(),
+        details: Default::default(),
     };
     (session(&platform, second).unwrap()).set_diagnostics(vec![error]);
     run_until(
         &mut platform,
         COMMAND_FORMAT_SELECTION,
-        "Format Selection: Syntax error in line 1: expected SEMICOLON",
+        "Format Selection: fakefmt cannot read line 1",
     );
 
     fs::write(
@@ -1637,27 +1661,24 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
 
     const METHOD: &str = "textDocument/semanticTokens/full";
     let project = Project::new();
-    let rust = project.file("main.rs");
+    let source = project.file("main.fake");
     let settings = project.file("settings.toml");
-    fs::write(&rust, "Type").unwrap();
+    fs::write(&source, "Type").unwrap();
     let mut platform = Platform::builder()
         .user_settings(&settings)
         .module(EditorModule)
         .module(LanguageServerModule)
-        .module(FakeAdapter {
-            language: "rust",
-            ..project.adapter(
-                FAKE,
-                &[
-                    "--defer-answers",
-                    "--capabilities",
-                    r#"{"semanticTokensProvider":{"legend":{"tokenTypes":["struct"],"tokenModifiers":[]},"full":true}}"#,
-                ],
-                Duration::from_secs(8),
-            )
-        })
+        .module(project.adapter(
+            FAKE,
+            &[
+                "--defer-answers",
+                "--capabilities",
+                r#"{"semanticTokensProvider":{"legend":{"tokenTypes":["struct"],"tokenModifiers":[]},"full":true}}"#,
+            ],
+            Duration::from_secs(8),
+        ))
         .build();
-    let id = open(&mut platform, &rust);
+    let id = open(&mut platform, &source);
     let document = session(&platform, id).unwrap();
     let wait_request = |platform: &mut Platform, count: usize| {
         settle_log(platform, &project, "semantic request", |log| {
@@ -1720,7 +1741,7 @@ fn semantic_colors_debounce_cancel_and_follow_only_the_active_revision() {
     });
     assert!(document.semantic_highlighting().is_none());
 
-    let reopened = open(&mut platform, &rust);
+    let reopened = open(&mut platform, &source);
     let current = wait_request(&mut platform, 4);
     let reopened_session = session(&platform, reopened).unwrap();
     reply(&mut platform, reopened, &closing, json!([0, 0, 4, 0, 0]));
@@ -2176,6 +2197,7 @@ impl Module for DuplicateAdapter {
                 workspace_command: None,
                 reload_request: None,
                 name: "fake".into(),
+                language_title: "Fake".into(),
                 languages: vec!["fake".into()],
                 program: FAKE.into(),
                 args: Vec::new(),
@@ -2187,6 +2209,11 @@ impl Module for DuplicateAdapter {
                 start_timeout: Duration::from_secs(1),
                 first_answer_timeout: Duration::from_secs(1),
                 install_hint: String::new(),
+                experimental_capabilities: Value::Null,
+                status: None,
+                formatting_hint: None,
+                go_to_command: None,
+                documented_item: None,
             },
         )
     }
@@ -2205,6 +2232,7 @@ fn server_names_are_unique() {
             start_timeout: Duration::from_secs(1),
             workspace_root: None,
             reload_request: None,
+            formatting_hint: None,
         })
         .module(DuplicateAdapter)
         .build();
@@ -4209,7 +4237,15 @@ fn links_in_the_documentation_lead_to_source_or_to_the_web() {
     let lib = other.join("lib.fake");
     let mut flags = explain(&project, "main", 3);
     let answers = json!({
-        "textDocument/hover": { "contents": "About main." },
+        "textDocument/hover": {
+            "contents": "```fake\napp\n```\n\n```fake\nmain\n```\n\nAbout main.",
+            "actions": [{ "commands": [
+                { "title": "Greeting", "command": "fake.goTo", "arguments": [
+                    { "uri": uri_of(&lib), "range": range(0, 3) },
+                ] },
+                { "title": "Run", "command": "fake.run" },
+            ] }],
+        },
         "workspace/symbol": [
             { "name": "Greeting", "kind": 23, "containerName": "Other<T>",
               "location": { "uri": project.uri("main.fake"), "range": range(0, 0) } },
@@ -4223,8 +4259,11 @@ fn links_in_the_documentation_lead_to_source_or_to_the_web() {
     let mut platform = platform_with_flags(&project, &flags);
     open_ready(&mut platform, &project);
     execute(&mut platform, COMMAND_DOCUMENTATION);
+    // The place above the declaration and the offer to go to a type are recognized.
+    let place = format!("{}#0:3", uri_of(&lib));
+    let text = format!("app\n```fake\nmain\n```\n\nGo to [`Greeting`](<{place}>)\n\nAbout main.");
     settle(&mut platform, "the text", |platform| {
-        documentation(platform) == "About main."
+        documentation(platform) == text
     });
     let follow = |platform: &mut Platform, link: &str| {
         let view = ViewTarget::View(ViewId::literal(VIEW_DOCUMENTATION));
@@ -4238,29 +4277,29 @@ fn links_in_the_documentation_lead_to_source_or_to_the_web() {
         ))
     };
 
-    let place = format!("{}#0:3", uri_of(&lib));
     follow(&mut platform, &place).unwrap();
     assert_eq!(at(&platform), Some((lib.clone(), TextPoint::new(1, 4))));
 
-    // The pages of generated documentation lead to the items they describe.
+    // Pages that the adapter knows lead to the items they describe.
     let explained = |platform: &mut Platform| {
         open(platform, &project.file("main.fake"));
         settle(platform, "the text", |platform| {
-            documentation(platform) == "About main."
+            documentation(platform) == text
         });
     };
-    for (page, point) in [
-        ("struct.Greeting.html#method.greet", TextPoint::new(2, 1)),
-        ("struct.Greeting.html", TextPoint::new(1, 1)),
+    for (page, query, point) in [
+        ("Greeting#greet", "fake greet", TextPoint::new(2, 1)),
+        ("Greeting", "fake Greeting", TextPoint::new(1, 1)),
     ] {
         explained(&mut platform);
-        let page = format!("https://docs.rs/app/1.0.0/app/{page}");
-        follow(&mut platform, &page).unwrap();
+        follow(&mut platform, &format!("https://docs.fake/{page}")).unwrap();
         settle(&mut platform, "the item opens", |platform| {
             at(platform).is_some_and(|(_, at)| at == point)
         });
+        let asked = project.received_of("workspace/symbol");
+        assert_eq!(asked.last().unwrap()["params"], json!({ "query": query }));
     }
-    let web = "https://doc.rust-lang.org/std/struct.Unknown.html";
+    let web = "https://docs.fake/Unknown";
     explained(&mut platform);
     follow(&mut platform, web).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -6893,6 +6932,10 @@ fn symbols_of_a_project_are_found_without_an_open_file() {
         platform.command_disabled_reason(&command, None).is_none()
     });
     assert!(servers(&platform).servers().is_empty());
+    assert!(
+        (platform.contributions().status_items(platform.shell()))
+            .any(|text| text == "Fake analysis idle")
+    );
 
     execute(&mut platform, COMMAND_WORKSPACE_SYMBOLS);
     symbol_event(&mut platform, ViewEvent::FilterChanged("gr".into()));
@@ -6922,6 +6965,29 @@ fn symbols_of_a_project_are_found_without_an_open_file() {
             document.resource == project.file("main.fake").display().to_string()
                 && revealed(platform, document.id) == Some(TextPoint::new(1, 2))
         })
+    });
+}
+
+#[test]
+fn the_search_for_a_workspace_names_the_language() {
+    let project = Project::new();
+    fs::write(project.file("hold"), "").unwrap();
+    let mut adapter = project.adapter(FAKE, &[], Duration::from_secs(20));
+    adapter.workspace_root = Some(|place, folder, command, cancellation| {
+        while place.files().exists(&folder.join("hold")) && !cancellation.is_cancelled() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fake_workspace_root(place, folder, command, cancellation)
+    });
+    let mut platform = platform_with_projects(adapter);
+    open(&mut platform, &project.file("main.fake"));
+    settle(&mut platform, "the search is shown", |platform| {
+        (platform.contributions().status_items(platform.shell()))
+            .any(|text| text == "project: Discovering Fake workspace")
+    });
+    fs::remove_file(project.file("hold")).unwrap();
+    settle(&mut platform, "the server runs", |platform| {
+        state(platform) == Some(ServerState::Ready)
     });
 }
 
@@ -7240,15 +7306,24 @@ fn analyzer_health_and_quiescence_are_persistent_and_recover() {
     };
     assert!(project.received().iter().any(|message| {
         message["method"] == "initialize"
-            && message["params"]["capabilities"]["experimental"]["serverStatusNotification"] == true
+            && message["params"]["capabilities"]["experimental"] == json!({ "tellsStatus": true })
     }));
     report(&platform, "warning", false, Some("a dependency is missing"));
     settle(&mut platform, "partial analysis with work remaining", |p| {
         status_is(
             p,
-            "Partial analysis · Indexing Rust",
+            "Partial analysis · Indexing Fake",
             Some("a dependency is missing\nClick to open Language Servers."),
             true,
+        )
+    });
+    report(&platform, "warning", true, None);
+    settle(&mut platform, "a warning without a reason", |p| {
+        status_is(
+            p,
+            "Partial analysis",
+            Some("Fake analysis is partially available\nClick to open Language Servers."),
+            false,
         )
     });
     report(&platform, "error", true, Some("invalid manifest"));

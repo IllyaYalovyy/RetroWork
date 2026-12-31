@@ -1,5 +1,6 @@
 //! What only a window needs.
 
+mod analyzer;
 mod debugger;
 mod language;
 mod macro_expansion;
@@ -16,7 +17,7 @@ use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain};
 use retrowork_editor::SourceLanguages;
 use retrowork_host::{task::ProcessSpec, work::Works};
-use retrowork_language_server::{LanguageServers, MAX_RESULTS, ServerSpec};
+use retrowork_language_server::{LanguageServers, MAX_RESULTS, ServerSpec, StatusNotification};
 use retrowork_platform::{
     ActivationContext, ActivationError, Dependency, Module, ModuleManifest, SettingDefinition,
 };
@@ -107,6 +108,7 @@ pub fn rust_analyzer(
 fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
     ServerSpec {
         name: ANALYZER.into(),
+        language_title: "Rust".into(),
         languages: vec![LANGUAGE.into()],
         program: ANALYZER.into(),
         args: Vec::new(),
@@ -141,6 +143,14 @@ fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
         install_hint: "Install it with `rustup component add rust-analyzer`, \
                        then use Tools > Restart Language Servers."
             .into(),
+        experimental_capabilities: analyzer::experimental_capabilities(),
+        status: Some(StatusNotification {
+            method: analyzer::STATUS,
+            read: Rc::new(analyzer::status),
+        }),
+        formatting_hint: Some(Rc::new(analyzer::formatting_hint)),
+        go_to_command: Some(analyzer::GO_TO),
+        documented_item: Some(Rc::new(analyzer::documented_item)),
     }
 }
 
