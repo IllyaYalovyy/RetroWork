@@ -8,7 +8,7 @@ pub mod found;
 mod history;
 mod languages;
 pub(crate) mod line_ends;
-mod settings;
+pub(crate) mod settings;
 mod text_view;
 
 use std::{path::Path, rc::Rc};
@@ -23,10 +23,10 @@ use retrowork_platform::{
 };
 use semver::Version;
 
-use crate::file_config;
-
 pub use formatting::{FormatReply, FormatResult, SaveFormatter, SaveFormatters};
-pub use retrowork_platform::{ClosingPair, SourceLanguage, SourceLanguages};
+pub use retrowork_platform::{
+    BlockComment, ClosingPair, LineComment, Quoted, SourceLanguage, SourceLanguages,
+};
 
 /// Module id that modules opening source documents depend on.
 pub const MODULE_ID: &str = "retrowork.editor";
@@ -215,7 +215,7 @@ pub struct DefaultStyle(settings::RulesOf);
 impl DefaultStyle {
     /// The font and the indentation from the settings in effect now.
     pub fn get(&self) -> retrowork_platform::SourceStyle {
-        (self.0)(&file_config::FileConfig::default()).style
+        (self.0)(&settings::Decided::default()).style
     }
 }
 

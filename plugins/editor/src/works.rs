@@ -99,7 +99,7 @@ impl Question for ReadSource {
             let found = path.display();
             return Err(format!("Cannot open {asked}: it now resolves to {found}"));
         }
-        let source = read(files, &path).map_err(|error| Refusal {
+        let source = read(place, &path).map_err(|error| Refusal {
             reason: format!("Cannot open {}: {error}", path.display()),
             is_foreign: matches!(error, FileError::TooLarge(_) | FileError::NotText),
         });
@@ -117,7 +117,8 @@ impl Question for ReadSource {
 
 /// Reads the file at `path`, which has no links. Fails if one is there by now, so
 /// that no document shows another file than the one it belongs to.
-fn read(files: &Files, path: &Path) -> Result<Source, FileError> {
+fn read(place: &Place, path: &Path) -> Result<Source, FileError> {
+    let files = place.files();
     let contents = match DocumentFile::open(files, path, MAX_SOURCE_BYTES) {
         Err(FileError::TooLarge(_) | FileError::InvalidUtf8) => {
             FileView::read(files, path, MAX_VIEW_BYTES).map(Contents::View)
@@ -133,7 +134,7 @@ fn read(files: &Files, path: &Path) -> Result<Source, FileError> {
     }
     Ok(Source {
         contents,
-        config: FileConfig::read(files, path),
+        config: FileConfig::read(place, path),
     })
 }
 
@@ -185,7 +186,7 @@ impl Question for ReadConfig {
     type Answer = Option<FileConfig>;
 
     fn answer(self, place: &Place) -> Self::Answer {
-        Some(FileConfig::read(place.files(), &self.0))
+        Some(FileConfig::read(place, &self.0))
     }
 
     fn lost(_: Lost) -> Self::Answer {

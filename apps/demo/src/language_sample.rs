@@ -1,6 +1,6 @@
 //! A sample language that uses only the public editor and module APIs.
 
-use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
+use retrowork_editor::{ClosingPair, LineComment, SourceLanguage, SourceLanguages};
 use retrowork_platform::{ActivationContext, ActivationError, Dependency, Module, ModuleManifest};
 
 pub(super) struct LanguageSample;
@@ -21,7 +21,7 @@ impl Module for LanguageSample {
             SourceLanguage {
                 name: "sample-script",
                 extensions: &["rws"],
-                line_comment: Some("#"),
+                line_comment: Some(LineComment::new("#")),
                 closing_pairs: &[ClosingPair {
                     open: "<",
                     close: ">",

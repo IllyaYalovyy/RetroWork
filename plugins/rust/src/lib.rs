@@ -24,6 +24,7 @@
 
 mod ask;
 mod check;
+mod formatter;
 mod module_files;
 mod processes;
 mod reader;
@@ -36,6 +37,7 @@ mod window;
 use std::path::{Path, PathBuf};
 
 use retrowork_cargo::{Toolchain, locate_workspace, workspace_root};
+use retrowork_editor::share_formatter_settings;
 use retrowork_host::{
     files::Files,
     place::Place,
@@ -65,6 +67,8 @@ const KNOWN: Language = Language {
     module_parts: module_files::parts,
 };
 
+/// The name that the language is registered with.
+const LANGUAGE: &str = "rust";
 const EXTENSIONS: &[&str] = &["rs"];
 
 fn resolve_analyzer(
@@ -98,6 +102,7 @@ pub fn works(works: &mut Works) {
     for extension in EXTENSIONS {
         share_language(works, extension, KNOWN);
     }
+    share_formatter_settings(works, formatter::RUSTFMT);
     share_roots(works, ANALYZER, ANALYZER_ROOTS);
     works
         .add::<ask::ReadModules>()

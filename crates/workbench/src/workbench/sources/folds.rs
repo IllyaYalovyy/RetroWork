@@ -17,6 +17,7 @@ use gpui::{
         input::{EditorState, FoldRange, InputEdit, RopeExt as _},
     },
 };
+use retrowork_platform::LineComment;
 
 /// The ranges of a language server for the text of the editor.
 type Served = Rc<[Range<usize>]>;
@@ -52,11 +53,11 @@ impl Folds {
     }
 
     /// Offers the ranges in `served`, or else those that `state` knows, and folds
-    /// again what the user folded. Lines that start with `comment` are comments.
+    /// again what the user folded. Lines that start with a `comment` are put together.
     fn settle(
         &mut self,
         served: Option<Served>,
-        comment: Option<&str>,
+        comment: Option<LineComment>,
         state: &mut EditorState,
         cx: &mut Context<EditorState>,
     ) {
@@ -89,7 +90,7 @@ impl Folds {
         }
         let text = state.text();
         let mut offered = match &served {
-            Some(served) => served_ranges(served, text),
+            Some(served) => served_ranges(served, comment, text),
             None => with_comments(known, comment, text),
         };
         offered.extend(&self.folded);
@@ -118,7 +119,7 @@ impl Folds {
 pub(super) fn keep(
     folds: &Rc<RefCell<Folds>>,
     served: Option<Served>,
-    comment: Option<&'static str>,
+    comment: Option<LineComment>,
     input: &Entity<EditorState>,
 ) -> impl IntoElement + use<> {
     let (folds, input) = (folds.clone(), input.clone());
@@ -176,7 +177,11 @@ fn is_closed(text: &Rope, first: usize, last: usize) -> bool {
 
 /// The lines of the ranges in `served`. The last one of a range stays in view if
 /// it closes what the first one opens, or if other code follows on it.
-fn served_ranges(served: &[Range<usize>], text: &Rope) -> Vec<FoldRange> {
+fn served_ranges(
+    served: &[Range<usize>],
+    comment: Option<LineComment>,
+    text: &Rope,
+) -> Vec<FoldRange> {
     (served.iter())
         .filter(|range| range.end <= text.len())
         .map(|range| {
@@ -186,7 +191,8 @@ fn served_ranges(served: &[Range<usize>], text: &Rope) -> Vec<FoldRange> {
                 .slice(range.end..text.line_end_offset(last))
                 .to_string();
             let rest = rest.trim_start_matches([' ', '\t', '\r', ',', ';']);
-            let is_shared = !rest.is_empty() && !rest.starts_with("//");
+            let is_comment = comment.is_some_and(|comment| comment.start_of(rest).is_some());
+            let is_shared = !rest.is_empty() && !is_comment;
             let stays = is_shared || is_closed(text, first, last);
             FoldRange::new(first, last + usize::from(!stays))
         })
@@ -195,8 +201,8 @@ fn served_ranges(served: &[Range<usize>], text: &Rope) -> Vec<FoldRange> {
 
 /// The ranges in `known`, with one for each block of comments in place of those
 /// for its lines.
-fn with_comments(known: &[FoldRange], marker: Option<&str>, text: &Rope) -> Vec<FoldRange> {
-    let blocks = marker.map_or_else(Vec::new, |marker| comment_blocks(text, marker));
+fn with_comments(known: &[FoldRange], comment: Option<LineComment>, text: &Rope) -> Vec<FoldRange> {
+    let blocks = comment.map_or_else(Vec::new, |comment| comment_blocks(text, comment));
     let is_of_comment = |fold: &FoldRange| {
         let next = blocks.partition_point(|block| block.start_line <= fold.start_line);
         (next.checked_sub(1).map(|index| blocks[index])).is_some_and(|block| {
@@ -208,20 +214,19 @@ fn with_comments(known: &[FoldRange], marker: Option<&str>, text: &Rope) -> Vec<
     others.chain(blocks.iter().copied()).collect()
 }
 
-/// The blocks of lines in `text` that start with `marker`, also those of one line.
+/// The blocks of lines in `text` that start with a `comment`, also those of one line.
 /// Documentation is not in one block with other comments.
-fn comment_blocks(text: &Rope, marker: &str) -> Vec<FoldRange> {
+fn comment_blocks(text: &Rope, comment: LineComment) -> Vec<FoldRange> {
     let kind = |row: usize| {
         let line = text.slice_line(row);
-        let mut signs = line.chars().skip_while(|sign| sign.is_whitespace());
-        if !marker.chars().all(|sign| signs.next() == Some(sign)) {
+        let signs = line.chars().skip_while(|sign| sign.is_whitespace());
+        // Most lines are code, which is not copied.
+        let mut start = signs.clone();
+        if !comment.sign.chars().all(|sign| start.next() == Some(sign)) {
             return None;
         }
-        Some(match (signs.next(), signs.next()) {
-            (Some('/'), next) if next != Some('/') => '/',
-            (Some('!'), _) => '!',
-            _ => ' ',
-        })
+        let start: String = signs.take_while(|sign| !sign.is_whitespace()).collect();
+        comment.start_of(&start)
     };
     let mut blocks: Vec<FoldRange> = Vec::new();
     let mut above = None;
@@ -241,6 +246,11 @@ fn comment_blocks(text: &Rope, marker: &str) -> Vec<FoldRange> {
 mod tests {
     use super::*;
 
+    const RUST: LineComment = LineComment {
+        documentation: &["///", "//!"],
+        ..LineComment::new("//")
+    };
+
     fn folds(ranges: &[(usize, usize)]) -> Vec<FoldRange> {
         (ranges.iter())
             .map(|(first, last)| FoldRange::new(*first, *last))
@@ -254,7 +264,7 @@ mod tests {
         );
         // The grammar has one for each line of documentation, and the function.
         let known = folds(&[(0, 2), (1, 3), (3, 5), (4, 6), (6, 10)]);
-        let mut all = with_comments(&known, Some("//"), &text);
+        let mut all = with_comments(&known, Some(RUST), &text);
         all.retain(|fold| fold.start_line + 1 < fold.end_line);
         all.sort_by_key(|fold| fold.start_line);
         assert_eq!(all, folds(&[(0, 2), (3, 5), (6, 10), (7, 9)]));
@@ -266,7 +276,7 @@ mod tests {
         let hidden = |source: &str| {
             let (first, last) = (source.find('<').unwrap(), source.find('>').unwrap() - 1);
             let text = Rope::from(source.replace(['<', '>'], ""));
-            let fold = served_ranges(std::slice::from_ref(&(first..last)), &text)[0];
+            let fold = served_ranges(std::slice::from_ref(&(first..last)), Some(RUST), &text)[0];
             (fold.start_line + 1..fold.end_line).collect::<Vec<_>>()
         };
         assert_eq!(

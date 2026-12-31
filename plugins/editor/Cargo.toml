@@ -25,7 +25,6 @@ ropey = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
-toml = { workspace = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }

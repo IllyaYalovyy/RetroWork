@@ -47,8 +47,8 @@ use gpui::component::{
     },
 };
 use retrowork_platform::{
-    DocumentId, EditorGroup, GroupId, Indentation, LineBreak, Reveal, Severity, SourceLanguages,
-    SourceModel, TextPoint,
+    DocumentId, EditorGroup, GroupId, Indentation, LineBreak, Reveal, Severity, SourceLanguage,
+    SourceLanguages, SourceModel, TextPoint,
     brackets::{MAX_SCANNED_BYTES, matching_bracket},
     document_session::{
         Diagnostic, DocumentSession, ExternalChange, Occurrence, SemanticColor,
@@ -89,7 +89,8 @@ pub(super) struct SourceEditor {
     read_only: bool,
     text: Arc<str>,
     language: Option<&'static str>,
-    match_brackets: bool,
+    /// The rules for the brackets of the language, if they are matched.
+    bracket_rules: Option<Rc<SourceLanguage>>,
     reveal: Option<Reveal>,
     /// The last place in the text that gave this editor the keyboard.
     entered_at: Option<Reveal>,
@@ -278,7 +279,7 @@ impl Workbench {
             read_only: false,
             text: Arc::from(""),
             language: None,
-            match_brackets: false,
+            bracket_rules: None,
             reveal: None,
             entered_at: None,
             indentation: None,
@@ -551,7 +552,7 @@ impl Workbench {
                 input.set_highlighter(model.language.unwrap_or_default(), cx)
             });
             editor.language = model.language;
-            editor.match_brackets = rules.is_some_and(|rules| rules.match_brackets);
+            editor.bracket_rules = rules.filter(|rules| rules.match_brackets);
             editor.brackets.cursor = None;
         }
         if !Arc::ptr_eq(&editor.text, &model.text) {
@@ -697,7 +698,6 @@ impl Workbench {
             let languages = self.platform.services().get::<SourceLanguages>();
             let comment = (languages.zip(model.language))
                 .and_then(|(languages, name)| languages.get(name))
-                .filter(|language| language.line_comment_end.is_empty())
                 .and_then(|language| language.line_comment);
             folds::keep(&editor.folds, served, comment, &editor.input).into_any_element()
         });
@@ -1154,16 +1154,11 @@ impl SourceEditor {
         let cursor = state.cursor();
         if self.brackets.cursor != Some(cursor) {
             self.brackets.cursor = Some(cursor);
-            let pair = match state.text() {
-                // Nothing is copied unless a bracket is next to the cursor.
-                text if self.match_brackets
-                    && text.len() <= MAX_SCANNED_BYTES
-                    && next_to_bracket(text, cursor) =>
-                {
-                    matching_bracket(&text.to_string(), cursor)
-                }
-                _ => None,
-            };
+            let text = state.text();
+            // Nothing is copied unless a bracket is next to the cursor.
+            let pair = (self.bracket_rules.as_ref())
+                .filter(|_| text.len() <= MAX_SCANNED_BYTES && next_to_bracket(text, cursor))
+                .and_then(|rules| matching_bracket(rules, &text.to_string(), cursor));
             if pair != self.brackets.pair {
                 self.brackets.pair = pair;
                 self.mark_brackets(pair, cx);

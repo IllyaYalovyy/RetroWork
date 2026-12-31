@@ -485,9 +485,10 @@ to closed files, but the marks of such a file are right when it is opened.
   Sort Lines change the cursor line or every selected line of an editable source as
   one undo step. All but the first are in Edit > Lines. Expand and Shrink Selection
   (Alt+Shift+. and Alt+Shift+,) follow the grammar of the language. In Rust the
-  editor closes brackets and double quotes, keeps indentation on Enter and marks
-  the bracket matching the one at the cursor. Ctrl with the arrow keys, Backspace
-  and Delete goes by the names in code, Home goes to the first letter of a line,
+  editor closes brackets and double quotes and keeps indentation on Enter. In Rust,
+  JSON and shell scripts it marks the bracket matching the one at the cursor. Ctrl
+  with the arrow keys, Backspace and Delete goes by the names in code, Home goes to
+  the first letter of a line,
   Cut and Copy without a selection take the whole line, a bracket typed over a
   selection surrounds it, and Enter goes on with a comment. See
   [Line editing and bracket matching](#line-editing-and-bracket-matching).
@@ -1921,7 +1922,7 @@ typing, and the document becomes modified.
   line gets both ends. A caret or selection edge in a removed token moves to where the text
   closes up. A document of a language without comments, such as a patch, disables
   the command with the reason "This document's language has no known
-  line-comment syntax"; a read-only source disables all seven.
+  comments"; a read-only source disables all seven.
 - **Shortcuts.** They are the NetBeans ones. Alt+Shift+arrows were the
   editor component's select-by-word (Left, Right) and add-cursor (Up, Down)
   keys, so the workbench binds each module shortcut also in the code editor's
@@ -1938,17 +1939,20 @@ typing, and the document becomes modified.
 - **Bracket matching.** The editor component has no bracket matching, so
   `platform::brackets::matching_bracket` scans the text for the bracket just
   before the cursor, or else the one just after it, and its partner. It skips
-  line and nested block comments, strings, raw strings, character literals and
-  lifetimes. The workbench fills the two brackets' backgrounds with a range
-  decoration of the editor and reports the pair in the `doc.brackets` element
+  the comments and quoted texts of the language: in Rust line and nested block
+  comments, strings, raw strings, character literals and lifetimes. It works in Rust,
+  JSON and shell scripts. In a script it does not know here-documents, so an
+  apostrophe in one can hide the partner of a bracket below it. The workbench fills
+  the two brackets' backgrounds with a range decoration of the editor and reports the pair in the `doc.brackets` element
   as `line:column line:column` (opening, then closing), empty when there is
   none. The pair is looked for again when the cursor or the text changes.
 
-**Limits.** Only `()`, `[]` and `{}` match, and only in Rust. A document over
+**Limits.** Only `()`, `[]` and `{}` match. A document over
 1 MiB shows no match, and the text is copied for a search only when a bracket
 is next to the cursor. Unbalanced code shows no match for the unbalanced
-bracket. The line comment is the only comment form; there is no block comment
-toggle, and a doc comment `///` counts as a comment, so toggling it leaves `/`. Outdent removes one whole level only from a line that starts with one,
+bracket. Toggle Comment comments lines, not a part of one, and a doc comment `///`
+counts as a comment, so toggling it leaves `/`. Outdent removes one whole level only
+from a line that starts with one,
 and Indent also indents blank lines, as the editor component does. Line
 commands use the main selection; extra cursors are left alone. A line break is
 `\n` or `\r\n`, and a break a command adds is the first one the text uses. The

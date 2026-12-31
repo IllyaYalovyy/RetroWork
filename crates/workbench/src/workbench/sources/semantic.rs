@@ -16,11 +16,11 @@ fn semantic_color(kind: SemanticKind, theme: &Theme) -> gpui::Hsla {
         let syntax = &theme.highlight_theme.style.syntax;
         let (style, hue) = match kind {
             SemanticKind::Type => (syntax.type_, theme.cyan),
-            SemanticKind::Trait => (None, theme.blue),
+            SemanticKind::Interface => (None, theme.blue),
             SemanticKind::Function => (syntax.function, theme.magenta),
             SemanticKind::Macro => (syntax.preproc, theme.yellow),
             SemanticKind::Mutable => (None, theme.magenta),
-            SemanticKind::Lifetime => (syntax.label, theme.green),
+            SemanticKind::Label => (syntax.label, theme.green),
             SemanticKind::Unsafe => (None, theme.red),
             SemanticKind::Format => (syntax.string_escape, theme.blue),
         };
@@ -30,11 +30,11 @@ fn semantic_color(kind: SemanticKind, theme: &Theme) -> gpui::Hsla {
     // Chosen for contrast on the light and dark editor surfaces.
     let (light, dark) = match kind {
         SemanticKind::Type => (0x006b6b, 0x62dacf),
-        SemanticKind::Trait => (0x3053a5, 0x93afff),
+        SemanticKind::Interface => (0x3053a5, 0x93afff),
         SemanticKind::Function => (0x70438e, 0xd0a8f0),
         SemanticKind::Macro => (0x854807, 0xf5bc73),
         SemanticKind::Mutable => (0x9f2863, 0xff9bd1),
-        SemanticKind::Lifetime => (0x496312, 0xb6d87b),
+        SemanticKind::Label => (0x496312, 0xb6d87b),
         SemanticKind::Unsafe => (0xa3291c, 0xff9d8b),
         SemanticKind::Format => (0x1d5fa8, 0x8cc8ff),
     };

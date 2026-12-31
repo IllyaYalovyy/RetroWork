@@ -15,7 +15,17 @@ path = "src/main.rs"
 serde = { workspace = true }
 serde_json = { workspace = true }
 semver = { workspace = true }
-gpui = { workspace = true }
+# The grammars that colour the languages which the modules register. JSON comes with them.
+gpui = { workspace = true, features = [
+    "tree-sitter-bash",
+    "tree-sitter-diff",
+    "tree-sitter-html",
+    "tree-sitter-make",
+    "tree-sitter-markdown",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-yaml",
+] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 retrowork-assistant = { workspace = true, features = ["window"] }

@@ -113,7 +113,7 @@ pub struct CodeMark {
 pub const MAX_GUTTER_MARKS: usize = 256;
 
 /// Where the indentation of a source document comes from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IndentationOrigin {
     /// The editor settings.
     #[default]
@@ -122,8 +122,9 @@ pub enum IndentationOrigin {
     Language,
     /// An `.editorconfig` file that applies to the document.
     EditorConfig,
-    /// The `rustfmt.toml` or `.rustfmt.toml` file of the document's package.
-    Rustfmt,
+    /// The settings file with this name, which belongs to the formatter of the document's
+    /// language.
+    Formatter(&'static str),
 }
 
 impl IndentationOrigin {
@@ -133,7 +134,7 @@ impl IndentationOrigin {
             IndentationOrigin::Settings => "settings",
             IndentationOrigin::Language => "language",
             IndentationOrigin::EditorConfig => ".editorconfig",
-            IndentationOrigin::Rustfmt => "rustfmt.toml",
+            IndentationOrigin::Formatter(file) => file,
         }
     }
 }

@@ -325,7 +325,8 @@ Support for a language server is a bundled module that depends on
 `retrowork.language-server` and registers a `ServerSpec` with the
 `LanguageServers` service during activation; `plugins/rust` registers
 rust-analyzer this way. The spec holds everything specific to the server:
-which extensions it handles, how to run it, its initialization options, how
+which languages it handles, by the names they are registered with as described in the
+next section, how to run it, its initialization options, how
 long it may take to start, what to tell users who have not installed it, and
 `root`, which picks the folder it analyses for a file. `root` runs on the UI
 thread when a document first opens and may look at metadata but not read
@@ -355,28 +356,46 @@ cursor is.
    a `SourceLanguage`. Give it a unique lowercase name and what recognizes its
    files: exact extensions without dots, exact file names, or the programs
    named in a first line that starts with `#!`. Without a grammar of that name, `grammar`
-   names the language whose colors it borrows. Set `line_comment` to the token
-   Toggle Comment inserts and removes, or `None` to leave that command
-   unavailable, and `line_comment_end` if the comment must be closed.
+   names the language whose colors it borrows. `line_comment` is the comment that
+   Toggle Comment inserts and removes, with the signs of its `documentation`, which
+   Enter and folding keep apart. `block_comment` is one with an end, which Toggle
+   Comment uses where there is no other. Without both the command is unavailable.
    `indentation` is the convention of the language, if it has one. Each `ClosingPair` specifies an opener and closer. Use
    `code_only` to suppress pairing in strings and comments when a grammar
    supplies syntax context. An empty list disables automatic pairing for
-   the language. Leave `match_brackets` off unless Rust-style bracket
-   matching also fits the language.
+   the language. Turn `match_brackets` on once the comments and `quoted` describe
+   what is not code: each `Quoted` has the signs around a string, and says whether
+   a backslash escapes in it. Set `after_space` of the line comment and
+   `escapes_code` for languages like that of a shell.
 3. Add the module to the application builder. The demo adds
    `apps/demo/src/language_sample.rs` with `--samples`. Open an `example.rws`
    file, type `<` at the end of a line to get `<>`, and use Edit →
    Toggle Comment or Ctrl+Shift+C to add or remove `#` on selected lines.
 
-The Editor resolves the rules from the current file path, including after
-Save As or reopening a saved tab. An unclaimed file uses plain text.
+The Editor resolves the rules from the current file path and the first line, including
+after Save As or reopening a saved tab. An unclaimed file uses plain text. Language
+servers find the language of a file in the same way when it is opened or gets another
+name, so a server can serve a file that has only a known name or first line. It is told
+the name of the language as its language id.
+
+If a tool of your language writes files in a language that another module registers, add
+their names to that one with `register_file_names` instead of registering it again.
+The Rust module does so for `Cargo.lock`, which is TOML. The Editor itself only names
+files that no plugin here can take over.
+
+If a formatter of the language has settings for the indentation, call
+`retrowork_editor::share_formatter_settings` in the function `works` of the crate with
+the names of the file and a function that reads its text. `plugins/rust/src/formatter.rs`
+does so for `rustfmt.toml`. The Editor looks for the file, and reads it again when it is
+saved.
 Duplicate names, extensions, file names or programs fail registration. Registrations commit with their
 module and are removed at platform shutdown. `SourceLanguages::get`,
 `for_path`, `for_file` and `contributor` expose the committed rules and their
 owner.
 
 Use a canonical grammar name such as `rust` to select highlighting already
-compiled into the application. The `text` name is reserved for plain text.
+compiled into the application. Its grammars are features of `gpui` in
+`apps/demo/Cargo.toml`. The `text` name is reserved for plain text.
 Editor component aliases such as `rs` are rejected because they share the
 canonical language's editing configuration. A unique name without a compiled
 grammar still supports recognition, comments and pairing. Workbench uses the

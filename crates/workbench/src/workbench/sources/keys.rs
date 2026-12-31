@@ -20,7 +20,7 @@ use gpui::{
     point,
 };
 use lines::{copy_lines, dispatch, paste_lines, shift_lines};
-use retrowork_platform::{LineBreak, SourceLanguage, next_comment_line, steps};
+use retrowork_platform::{LineBreak, LineComment, SourceLanguage, next_comment_line, steps};
 use std::{borrow::Cow, cell::Cell};
 
 /// What stays free beside a caret that comes into view.
@@ -82,8 +82,7 @@ pub(super) fn language_keys(
     language: Rc<SourceLanguage>,
     goes_on: bool,
 ) -> Div {
-    let comment =
-        (language.line_comment).filter(|_| goes_on && language.line_comment_end.is_empty());
+    let comment = language.line_comment.filter(|_| goes_on);
     let area = answer(area, input, move |enter: &Enter, input, window, cx| {
         !enter.secondary
             && comment.is_some_and(|comment| {
@@ -348,7 +347,7 @@ fn shift_whole_lines(
 /// begins.
 fn continue_comment(
     editor: &mut EditorState,
-    comment: &str,
+    comment: LineComment,
     window: &mut Window,
     cx: &mut Context<EditorState>,
 ) -> bool {

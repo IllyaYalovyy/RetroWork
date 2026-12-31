@@ -143,7 +143,8 @@ impl Highlighting {
         let document = shell.active_document().filter(|_| self.enabled.get())?;
         let session = file_session(document)?;
         let path = session.path();
-        if path.extension().is_none_or(|ext| ext != "rs") {
+        let (spec, _) = self.servers.spec_of(&session)?;
+        if !spec.has_semantic_colors() {
             return None;
         }
         let epoch = if session.text().len() > MAX_BYTES {
@@ -339,11 +340,11 @@ fn kind(name: &str, bits: u32, mutable: u32, unsafe_: u32) -> Option<SemanticKin
         "type" | "class" | "struct" | "enum" | "typeParameter" | "builtinType" | "typeAlias" => {
             SemanticKind::Type
         }
-        "interface" | "trait" => SemanticKind::Trait,
+        "interface" | "trait" => SemanticKind::Interface,
         "function" | "method" => SemanticKind::Function,
         "macro" => SemanticKind::Macro,
         "variable" | "parameter" | "selfKeyword" if bits & mutable != 0 => SemanticKind::Mutable,
-        "lifetime" => SemanticKind::Lifetime,
+        "lifetime" => SemanticKind::Label,
         _ => return None,
     })
 }
@@ -425,8 +426,8 @@ mod tests {
                 .map(|color| (color.range.start, color.kind))
                 .collect::<Vec<_>>(),
             [
-                (5, SemanticKind::Lifetime),
-                (7, SemanticKind::Trait),
+                (5, SemanticKind::Label),
+                (7, SemanticKind::Interface),
                 (9, SemanticKind::Mutable),
                 (11, SemanticKind::Type),
                 (13, SemanticKind::Function),

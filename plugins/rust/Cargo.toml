@@ -12,7 +12,6 @@ default = ["window"]
 # What a window needs. The helper only has the works.
 window = [
     "dep:lsp-types",
-    "dep:retrowork-editor",
     "dep:ropey",
     "dep:rustix",
     "dep:semver",
@@ -35,7 +34,7 @@ doc = false
 retrowork-host = { workspace = true }
 cargo-platform = { workspace = true }
 ra_ap_syntax = { workspace = true }
-retrowork-editor = { workspace = true, optional = true }
+retrowork-editor = { workspace = true }
 lsp-types = { workspace = true, optional = true }
 retrowork-cargo = { workspace = true }
 retrowork-language-server = { workspace = true }
@@ -46,6 +45,7 @@ rustix = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 retrowork-platform = { workspace = true, features = ["test-support"] }

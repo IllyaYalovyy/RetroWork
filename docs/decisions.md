@@ -992,7 +992,7 @@ reads them for each document; the workbench reads the theme.
   for each of width and tabs separately. For Rust files rustfmt.toml is what
   `cargo fmt` enforces, and rustfmt ignores `.editorconfig`, so it must win
   for the editor to agree with the formatter.
-- **Where the files are read.** On the UI thread. Each `.editorconfig`,
+- **Where the files are read.** Beside the files, with the source. Each `.editorconfig`,
   `rustfmt.toml` and `.rustfmt.toml` is opened without blocking and must be a
   regular file of at most 64 KiB, or it is ignored with a warning in Output.
   Reading happens when a document loads, reloads or changes its name, and when an indentation file
@@ -1367,16 +1367,31 @@ No library or tool was added. The choices, with what was reused:
   selection (`platform::line_edit`), unit tested, and applied through the
   editor's `replace` so the component records one undo step and reports one edit.
   A multi-edit helper of the component (`replace_text_in_ranges`) is not public.
-- **Language rules use the module registry.** File extensions, comment
-  tokens and automatic pairs come from the same registration. The existing
+- **A language is described once.** File extensions, comments, quoted texts and
+  automatic pairs come from the same registration (`SourceLanguage`), which the
+  language servers and the brackets use, too. The rules for comments and quotes are
+  data, not a function for each language, so that a package can hold them later.
+  They cover raw strings, comments in comments and a quote that can also start a
+  lifetime. Texts that end with a word of their own, such as a here-document of a
+  shell, are read as code. The settings of a formatter are found by the
+  Editor and read by the module of the language, so the `toml` library moved to the
+  Rust module with `rustfmt.toml`. The grammars are features of the application
+  crate, not of the workbench. The existing
   activation transaction reserves the language name and all extensions
   together and releases them together. Registration rejects the pinned
   component's aliases because its editing configurations are shared by
-  canonical name and its editing-name resolver is private. Rust shares its
-  name and extensions with its existing language-server adapter. The sample
+  canonical name and its editing-name resolver is private. Language-server
+  adapters name the languages that they serve. The sample
   uses the editor registration alone. No dependency was added.
+- **Files of one language are named by its plugin.** The Rust module adds
+  `Cargo.lock` to TOML with `SourceLanguages::register_file_names`; without that
+  module the file is plain text. The Editor keeps the names of files that several
+  languages share or that no plugin here could take over: those of shells, Make,
+  Docker, Git and `.editorconfig`, `.clang-format` and `.clang-tidy` of the C family,
+  and `.npmrc` of JavaScript and TypeScript. Taking `.npmrc` out would only lose
+  its comments and pairs.
 - **Common files use the component's grammars.** The Editor registers the file
-  types that a Rust project holds, so that no plugin is needed to read a
+  types that most projects hold, so that no plugin is needed to read a
   manifest. The Tree-sitter grammars for Bash, diff, HTML, Make, Markdown, TOML
   and YAML are features of GPUI Kit (`tree-sitter-bash`, `tree-sitter-diff`,
   `tree-sitter-html`, `tree-sitter-make`, `tree-sitter-md`,

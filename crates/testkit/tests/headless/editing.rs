@@ -96,7 +96,10 @@ impl Module for BesideLines {
         let rust = SourceLanguage {
             name: "rust",
             extensions: &["rs"],
-            line_comment: Some("//"),
+            line_comment: Some(LineComment {
+                documentation: &["///", "//!"],
+                ..LineComment::new("//")
+            }),
             ..SourceLanguage::default()
         };
         cx.require_service::<SourceLanguages>()?
@@ -866,53 +869,6 @@ fn editing_platform(settings: &Path, files: &[&Path]) -> Platform {
         platform.flush_requests().unwrap();
     }
     platform
-}
-
-#[gpui::test]
-fn tab_and_enter_insert_the_indentation_in_effect(cx: &mut TestAppContext) {
-    let directory = tempfile::tempdir().unwrap();
-    let settings = directory.path().join("settings.toml");
-    fs::write(&settings, "[editor]\ntab-width = 2\n").unwrap();
-    let project = directory.path().join("project");
-    let hard = project.join("hard");
-    let wide = project.join("wide");
-    fs::create_dir_all(&hard).unwrap();
-    fs::create_dir_all(&wide).unwrap();
-    fs::write(hard.join("rustfmt.toml"), "hard_tabs = true\n").unwrap();
-    fs::write(wide.join(".editorconfig"), "[*.rs]\nindent_size = 3\n").unwrap();
-    let files = [
-        project.join("plain.rs"),
-        hard.join("hard.rs"),
-        wide.join("wide.rs"),
-    ];
-    for file in &files {
-        fs::write(file, "").unwrap();
-    }
-    let platform = editing_platform(&settings, &files.each_ref().map(|file| file.as_path()));
-    let mut driver = Headless::launch(cx, platform);
-    let mut ui = Ui::new(&mut driver);
-    let tab = |file: &Path| format!("doc.tab.projects.source:{}", file.display());
-
-    // The settings: two spaces. Enter after a brace indents one level and
-    // Tab adds another.
-    ui.click(&tab(&files[0])).unwrap();
-    ui.expect_text("doc.indentation", "Spaces: 2 (settings)")
-        .unwrap();
-    scenarios::indent_after_brace(&mut ui, "fn f() {", "  ", "    ").unwrap();
-    ui.expect_text_contains("doc.position", "Spaces: 2")
-        .unwrap();
-
-    // A rustfmt.toml that asks for hard tabs overrides the spaces setting.
-    ui.click(&tab(&files[1])).unwrap();
-    ui.expect_text("doc.indentation", "Tabs: 2 (rustfmt.toml)")
-        .unwrap();
-    scenarios::indent_after_brace(&mut ui, "fn f() {", "\t", "\t\t").unwrap();
-
-    // An .editorconfig width overrides the setting's width.
-    ui.click(&tab(&files[2])).unwrap();
-    ui.expect_text("doc.indentation", "Spaces: 3 (.editorconfig)")
-        .unwrap();
-    scenarios::indent_after_brace(&mut ui, "fn f() {", "   ", "      ").unwrap();
 }
 
 /// Waits for `condition`, which depends on a settings file being read in the

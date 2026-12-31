@@ -1,6 +1,7 @@
 //! What only a window needs.
 
 mod debugger;
+mod language;
 mod macro_expansion;
 mod module_files;
 mod modules;
@@ -13,7 +14,7 @@ use std::{path::Path, rc::Rc, time::Duration};
 
 use policy::Policy;
 use retrowork_cargo::{CargoSettings, Toolchain};
-use retrowork_editor::{ClosingPair, SourceLanguage, SourceLanguages};
+use retrowork_editor::SourceLanguages;
 use retrowork_host::{task::ProcessSpec, work::Works};
 use retrowork_language_server::{LanguageServers, MAX_RESULTS, ServerSpec};
 use retrowork_platform::{
@@ -24,27 +25,10 @@ use save_checks::SaveChecks;
 use semver::Version;
 use serde_json::{Value, json};
 
-use crate::{ANALYZER, ANALYZER_ROOTS, EXTENSIONS};
+use crate::{ANALYZER, ANALYZER_ROOTS, LANGUAGE};
 
 /// Module id of the Rust module.
 pub const MODULE_ID: &str = "retrowork.rust";
-
-const LANGUAGE: &str = "rust";
-const CLOSING_PAIRS: &[ClosingPair] = &[
-    pair("(", ")"),
-    pair("[", "]"),
-    pair("{", "}"),
-    pair("\"", "\""),
-];
-
-/// Rust pairs delimiters in code. A single quote can begin a lifetime or a label.
-const fn pair(open: &'static str, close: &'static str) -> ClosingPair {
-    ClosingPair {
-        open,
-        close,
-        code_only: true,
-    }
-}
 
 /// rust-analyzer's options for analysing with `configuration`: its Cargo
 /// features, target triple and environment. Without a configuration, or
@@ -123,11 +107,7 @@ pub fn rust_analyzer(
 fn server(options_at: impl Fn(&Path) -> Value + 'static) -> ServerSpec {
     ServerSpec {
         name: ANALYZER.into(),
-        language_id: LANGUAGE.into(),
-        extensions: EXTENSIONS
-            .iter()
-            .map(|extension| (*extension).into())
-            .collect(),
+        languages: vec![LANGUAGE.into()],
         program: ANALYZER.into(),
         args: Vec::new(),
         process: None,
@@ -200,17 +180,9 @@ impl Module for RustModule {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        cx.require_service::<SourceLanguages>()?.register(
-            cx,
-            SourceLanguage {
-                name: LANGUAGE,
-                extensions: EXTENSIONS,
-                line_comment: Some("//"),
-                closing_pairs: CLOSING_PAIRS,
-                match_brackets: true,
-                ..SourceLanguage::default()
-            },
-        )?;
+        let languages: Rc<SourceLanguages> = cx.require_service()?;
+        languages.register(cx, language::description())?;
+        languages.register_file_names(cx, "toml", &["Cargo.lock"])?;
         let servers: Rc<LanguageServers> = cx.require_service()?;
         let workspace: Rc<ProjectWorkspace> = cx.require_service()?;
         policy::contribute(cx, &workspace)?;

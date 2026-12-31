@@ -4,12 +4,12 @@
 use std::rc::Rc;
 
 use retrowork_platform::{
-    ActivationContext, ActivationError, Indentation, IndentationOrigin, Setting, SettingDefinition,
-    SourceStyle,
+    ActivationContext, ActivationError, Indentation, IndentationOrigin, LineBreak, Setting,
+    SettingDefinition, SourceLanguage, SourceStyle,
 };
 
 use crate::{
-    file_config::{FileConfig, MAX_WIDTH},
+    file_config::{FileConfig, FormatterIndentation, FormatterSettings},
     window::{
         auto_save::AutoSave,
         line_ends::{LineEnds, Trimmed},
@@ -21,15 +21,18 @@ pub(crate) const FONT_SIZES: std::ops::RangeInclusive<u32> = 6..=72;
 /// The font size of a new installation.
 pub(crate) const FONT_SIZE: u32 = 13;
 
+/// Widest level of indentation; wider values in a file are shortened to it.
+pub(crate) const MAX_WIDTH: usize = 16;
+
 /// How a file is shown and saved.
 pub(crate) struct FileRules {
     pub(crate) style: SourceStyle,
     pub(crate) line_ends: LineEnds,
 }
 
-/// Gives the rules for a file, from the settings in effect now and what the
-/// file's configuration files decided.
-pub(crate) type RulesOf = Rc<dyn Fn(&FileConfig) -> FileRules>;
+/// Gives the rules for a file, from the settings in effect now and what was
+/// decided for the file before them.
+pub(crate) type RulesOf = Rc<dyn Fn(&Decided) -> FileRules>;
 
 /// The registered editor settings. Reading them gives the values in effect at
 /// that moment, so open editors follow a changed settings file.
@@ -76,8 +79,8 @@ impl EditorSettings {
             "editor.tab-width",
             4_usize,
             "Columns of one indentation level: what the Tab key and automatic \
-             indent insert, from 1 to 16. An .editorconfig or rustfmt.toml value \
-             for the file takes precedence.",
+             indent insert, from 1 to 16. A value for the file takes precedence \
+             that is in the settings of its formatter or in an .editorconfig.",
         )
         .check(|width| {
             if (1..=MAX_WIDTH).contains(width) {
@@ -89,8 +92,9 @@ impl EditorSettings {
         let spaces = SettingDefinition::new(
             "editor.insert-spaces",
             true,
-            "Indent with spaces, not with tab characters. An .editorconfig or \
-             rustfmt.toml value for the file takes precedence.",
+            "Indent with spaces, not with tab characters. A value for the file takes \
+             precedence that is in the settings of its formatter or in an \
+             .editorconfig.",
         );
         let wrap = SettingDefinition::new(
             "editor.soft-wrap",
@@ -190,17 +194,62 @@ impl EditorSettings {
     }
 }
 
-impl FileConfig {
-    /// Completes what the files leave open with the convention of a language.
-    pub(crate) fn or_convention(mut self, convention: Option<(usize, bool)>) -> Self {
-        if let Some((width, tabs)) = convention
-            && (self.width.is_none() || self.tabs.is_none())
+/// What is decided for a file before the editor settings. A part that is open is `None`
+/// and comes from them.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Decided {
+    width: Option<usize>,
+    tabs: Option<bool>,
+    /// The first that decided about the indentation.
+    origin: Option<IndentationOrigin>,
+    trims_lines: Option<bool>,
+    final_break: Option<bool>,
+    line_break: Option<LineBreak>,
+}
+
+impl Decided {
+    /// Decides for a file of `language`. Each part of the indentation comes from the
+    /// first of these that sets it: the settings of the formatter, the `.editorconfig`
+    /// files, and the convention of the language.
+    pub(crate) fn new(
+        config: &FileConfig,
+        language: Option<&SourceLanguage>,
+        formatters: &[FormatterSettings],
+    ) -> Self {
+        let mut decided = Self {
+            trims_lines: config.trims_lines,
+            final_break: config.final_break,
+            line_break: config.line_break,
+            ..Self::default()
+        };
+        let known = language.map(|language| language.name);
+        let formatter = formatters.iter().find(|it| Some(it.language) == known);
+        if let Some(settings) = formatter
+            && let Some(found) =
+                (config.formatters.iter()).find(|found| found.language == settings.language)
+            && let Some(file) = settings.files.first()
         {
-            self.width = self.width.or(Some(width));
-            self.tabs = self.tabs.or(Some(tabs));
-            self.origin = self.origin.or(Some(IndentationOrigin::Language));
+            let FormatterIndentation { width, tabs } = found.indentation;
+            decided.fill(width, tabs, IndentationOrigin::Formatter(file));
         }
-        self
+        decided.fill(config.width, config.tabs, IndentationOrigin::EditorConfig);
+        if let Some((width, tabs)) = language.and_then(|language| language.indentation) {
+            decided.fill(Some(width), Some(tabs), IndentationOrigin::Language);
+        }
+        decided
+    }
+
+    /// Takes over the parts that are still open.
+    fn fill(&mut self, width: Option<usize>, tabs: Option<bool>, origin: IndentationOrigin) {
+        let width = width
+            .filter(|width| *width > 0)
+            .map(|width| width.min(MAX_WIDTH));
+        if width.is_none() && tabs.is_none() {
+            return;
+        }
+        self.width = self.width.or(width);
+        self.tabs = self.tabs.or(tabs);
+        self.origin = self.origin.or(Some(origin));
     }
 
     /// The ends of the lines for these files and the editor settings.

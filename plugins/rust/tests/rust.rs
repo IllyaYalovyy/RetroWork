@@ -84,12 +84,11 @@ fn rust_analyzer_never_runs_project_code() {
     assert_eq!(
         (
             spec.name.as_str(),
-            spec.language_id.as_str(),
+            spec.languages.as_slice(),
             spec.program.as_str()
         ),
-        ("rust-analyzer", "rust", "rust-analyzer")
+        ("rust-analyzer", &["rust".to_owned()][..], "rust-analyzer")
     );
-    assert_eq!(spec.extensions, ["rs"]);
     let options = (spec.initialization_options)(Path::new("/work"), None);
     assert_eq!(options["cargo"]["buildScripts"]["enable"], false);
     assert_eq!(options["procMacro"]["enable"], false);

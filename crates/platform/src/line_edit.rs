@@ -18,7 +18,7 @@ use std::{borrow::Cow, ops::Range};
 use ropey::{LineType, Rope};
 
 use crate::{
-    LineBreak,
+    LineBreak, LineComment,
     changes::{Version, conflicts, settle},
 };
 
@@ -89,7 +89,7 @@ pub enum NewCaret {
 /// A command on the selected lines that [`LineEdit::apply`] computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineEdit {
-    /// Comments the lines with the given line-comment token and what closes
+    /// Comments the lines with the given start of a comment and what closes
     /// it, if anything, or removes both when every non-blank line has them.
     ToggleComment(&'static str, &'static str),
     /// Copies the lines below themselves and selects the copy.
@@ -101,8 +101,8 @@ pub enum LineEdit {
     /// Removes the lines.
     Delete,
     /// Puts the lines into one, or a single line and the one below. A comment
-    /// that starts with the given token goes on without another one.
-    Join(&'static str),
+    /// of the given form goes on without another sign for it.
+    Join(Option<LineComment>),
     /// Puts the lines into the order of their texts, capital letters or not.
     Sort,
     /// Decides the conflicts that a merge left in the lines.
@@ -490,7 +490,11 @@ fn delete(text: &str, lines: &Lines, selection: &Range<usize>) -> TextChange {
 }
 
 /// The caret goes to where the last line came in.
-fn join(text: &str, lines: &Lines, comment: &str) -> Result<TextChange, &'static str> {
+fn join(
+    text: &str,
+    lines: &Lines,
+    comment: Option<LineComment>,
+) -> Result<TextChange, &'static str> {
     let mut end = lines.end;
     if !text[lines.start..end].contains('\n') {
         let below = end + break_len(text, end);
@@ -499,10 +503,11 @@ fn join(text: &str, lines: &Lines, comment: &str) -> Result<TextChange, &'static
         }
         end = line_end(text, below);
     }
-    // `///` and `//!` start with the token of a comment too.
     let commented = |line: &str| {
-        let body = line.trim_start().strip_prefix(comment)?;
-        Some(body.trim_start_matches(['/', '!']).trim_start().to_owned())
+        let line = line.trim_start();
+        let start = comment?.start_of(line)?;
+        let body = line[start.len()..].trim_start_matches(start.chars().next_back()?);
+        Some(body.trim_start().to_owned())
     };
     let mut joined = String::new();
     let mut caret = 0;
@@ -511,7 +516,7 @@ fn join(text: &str, lines: &Lines, comment: &str) -> Result<TextChange, &'static
             joined.push_str(line);
             continue;
         }
-        let goes_on = !comment.is_empty() && commented(&joined).is_some();
+        let goes_on = commented(&joined).is_some();
         let next = match commented(line).filter(|_| goes_on) {
             Some(body) => body,
             None => line.trim_start().to_owned(),
@@ -585,12 +590,15 @@ fn settle_lines(text: &str, lines: &Lines, version: Version) -> Result<TextChang
 /// What Enter at `at` puts in the place of which bytes, so that the comment there
 /// goes on in the next line. `None` where the next line is not one of the comment.
 ///
-/// `comment` starts a comment, which goes on when Enter splits it between two words.
-/// Text right behind the caret is code that the comment was typed in front of. At the
-/// end of the line `///` and `//!` always go on, and any other comment does after a
-/// blank and when its next line is there already. The next line has its text in the
-/// same column.
-pub fn next_comment_line(text: &Rope, at: usize, comment: &str) -> Option<(Range<usize>, String)> {
+/// A comment goes on when Enter splits it between two words. Text right behind the caret
+/// is code that the comment was typed in front of. At the end of the line one for the
+/// documentation always goes on, and any other does after a blank and when its next line
+/// is there already. The next line has its text in the same column.
+pub fn next_comment_line(
+    text: &Rope,
+    at: usize,
+    comment: LineComment,
+) -> Option<(Range<usize>, String)> {
     let row = text.byte_to_line_idx(at, LineType::LF);
     let line_at = |row| {
         text.get_line(row, LineType::LF)
@@ -605,7 +613,7 @@ pub fn next_comment_line(text: &Rope, at: usize, comment: &str) -> Option<(Range
     let said = before.get(body..)?;
 
     let goes_on = if after.trim().is_empty() {
-        token != comment
+        token != comment.sign
             || !said.trim().is_empty() && said.ends_with(' ')
             || line_at(row + 1)
                 .is_some_and(|next| comment_token(next.trim_start(), comment) == Some(token))
@@ -626,22 +634,25 @@ pub fn next_comment_line(text: &Rope, at: usize, comment: &str) -> Option<(Range
     Some((first..last, format!("{line_break}{indent}{token}{gap}")))
 }
 
-/// What starts the comment `line`: `comment`, or one sign more in a comment for
-/// the documentation. A longer run of the sign is a ruler.
-fn comment_token<'a>(line: &'a str, comment: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(comment)?;
-    let is_documentation = comment == "//" && rest.starts_with(['/', '!']);
-    let (token, rest) = line.split_at(comment.len() + usize::from(is_documentation));
-    (!rest.starts_with(token.chars().last()?)).then_some(token)
+/// What starts the comment `line`. A longer run of its last sign is a ruler.
+fn comment_token(line: &str, comment: LineComment) -> Option<&'static str> {
+    let token = comment.start_of(line)?;
+    let rest = &line[token.len()..];
+    (!rest.starts_with(token.chars().next_back()?)).then_some(token)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const RUST: LineComment = LineComment {
+        documentation: &["///", "//!"],
+        ..LineComment::new("//")
+    };
+
     /// `text` after Enter at the bar, which stands for the caret, if a comment
     /// goes on there.
-    fn after_enter(text: &str, comment: &str) -> Option<String> {
+    fn after_enter(text: &str, comment: LineComment) -> Option<String> {
         let at = text.find('|').unwrap();
         let mut text = text.replacen('|', "", 1);
         let (range, line) = next_comment_line(&Rope::from(&*text), at, comment)?;
@@ -664,9 +675,12 @@ mod tests {
             ("//| one", "//\n// |one"),
             ("a\r\n// b| c\r\n", "a\r\n// b\r\n// |c\r\n"),
         ] {
-            assert_eq!(after_enter(text, "//").as_deref(), Some(expected), "{text}");
+            assert_eq!(after_enter(text, RUST).as_deref(), Some(expected), "{text}");
         }
-        assert_eq!(after_enter("# a| b", "#").as_deref(), Some("# a\n# |b"));
+        assert_eq!(
+            after_enter("# a| b", LineComment::new("#")).as_deref(),
+            Some("# a\n# |b")
+        );
     }
 
     #[test]
@@ -685,9 +699,9 @@ mod tests {
             "let a; // one| two",
             "//////|\n// two",
         ] {
-            assert_eq!(after_enter(text, "//"), None, "{text}");
+            assert_eq!(after_enter(text, RUST), None, "{text}");
         }
-        assert_eq!(after_enter("## a| b", "#"), None);
+        assert_eq!(after_enter("## a| b", LineComment::new("#")), None);
     }
 
     /// The text after applying `edit` to the selection marked in `marked`
@@ -932,7 +946,7 @@ mod tests {
 
     #[test]
     fn lines_are_joined_as_one_would_write_them() {
-        let join = |marked| run(LineEdit::Join("//"), marked);
+        let join = |marked| run(LineEdit::Join(Some(RUST)), marked);
         for (marked, expected) in [
             ("let a =|\n    1;\nb", "let a =| 1;\nb"),
             ("|call(\n    a,\n    b,\n)", "call(|a,\n    b,\n)"),

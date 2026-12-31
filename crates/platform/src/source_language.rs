@@ -47,8 +47,87 @@ pub struct ClosingPair {
     pub code_only: bool,
 }
 
-/// Editing rules selected for a file independently of language server availability.
-/// It is recognized by at least one of a name, an extension or an interpreter.
+/// A comment that ends with its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineComment {
+    /// What starts it, such as `//`.
+    pub sign: &'static str,
+    /// What starts one for the documentation, such as `///`. Each begins with `sign`.
+    pub documentation: &'static [&'static str],
+    /// Whether the sign only starts a comment at the start of a line or after a space,
+    /// as in a shell, where `$#` is none.
+    pub after_space: bool,
+}
+
+impl LineComment {
+    /// A comment that `sign` starts anywhere in the code.
+    pub const fn new(sign: &'static str) -> Self {
+        Self {
+            sign,
+            documentation: &[],
+            after_space: false,
+        }
+    }
+
+    /// What starts the comment at the start of `line`: one of the signs for the
+    /// documentation, or `sign`. A longer row of the same character, as in `////`, is
+    /// not for the documentation.
+    pub fn start_of(&self, line: &str) -> Option<&'static str> {
+        let is_row = |start: &str, rest: &str| {
+            let mut signs = start.chars();
+            let first = signs.next();
+            signs.all(|sign| Some(sign) == first) && rest.chars().next() == first
+        };
+        (self.documentation.iter().copied())
+            .find(|start| (line.strip_prefix(start)).is_some_and(|rest| !is_row(start, rest)))
+            .or_else(|| line.starts_with(self.sign).then_some(self.sign))
+    }
+}
+
+/// A comment with an end of its own.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockComment {
+    /// What starts it, such as `/*`.
+    pub open: &'static str,
+    /// What ends it.
+    pub close: &'static str,
+    /// Whether it can have others inside, each with its own end.
+    pub nests: bool,
+}
+
+/// How a string or another text in quotes is written.
+#[derive(Clone, Copy, Debug)]
+pub struct Quoted {
+    /// What starts it. If that begins with a letter, it only counts at the start of a word.
+    pub open: &'static str,
+    /// What ends it.
+    pub close: &'static str,
+    /// Whether a backslash takes the meaning from the character after it.
+    pub escapes: bool,
+    /// An ASCII character that can stand any number of times before the last one of `open`,
+    /// and then as often after `close`, such as the `#` of `r#"…"#`.
+    pub fence: Option<char>,
+    /// Whether it is always a single character. An `open` without one and a `close`
+    /// behind it then has another meaning, like that of a lifetime.
+    pub is_character: bool,
+}
+
+impl Quoted {
+    /// A text that goes from `open` to the next `close`, whatever is between them.
+    pub const fn new(open: &'static str, close: &'static str) -> Self {
+        Self {
+            open,
+            close,
+            escapes: false,
+            fence: None,
+            is_character: false,
+        }
+    }
+}
+
+/// What the editor, the language servers and the brackets know about a language. A file
+/// is recognized by at least one of a name, an extension or an interpreter, whether or not
+/// a server is there for it.
 #[derive(Debug, Default)]
 pub struct SourceLanguage {
     /// Name shown in the editor. Use the canonical grammar name for highlighting.
@@ -63,13 +142,19 @@ pub struct SourceLanguage {
     pub file_names: &'static [&'static str],
     /// Programs that run a file which starts with `#!` and has no other rule.
     pub interpreters: &'static [&'static str],
-    /// Prefix inserted or removed by Toggle Comment.
-    pub line_comment: Option<&'static str>,
-    /// What closes a commented line, for languages that need it.
-    pub line_comment_end: &'static str,
+    /// The comment that Toggle Comment puts on a line.
+    pub line_comment: Option<LineComment>,
+    /// The comment with an end. Toggle Comment uses it where there is no other.
+    pub block_comment: Option<BlockComment>,
+    /// Strings and other quoted texts. The first that fits a place counts.
+    pub quoted: &'static [Quoted],
+    /// Whether a backslash also takes the meaning from the next character outside of
+    /// quotes, as in a shell.
+    pub escapes_code: bool,
     /// Automatic pairs replace the editor component's default pairs.
     pub closing_pairs: &'static [ClosingPair],
-    /// Highlight matching structural brackets using Rust lexical rules.
+    /// Marks the partner of a bracket. Those in comments and quotes do not count, so the
+    /// language needs its rules for both.
     pub match_brackets: bool,
     /// Columns of one indentation level and whether it is a tab character,
     /// where these files have a convention. Comes before the user's settings,
@@ -78,19 +163,31 @@ pub struct SourceLanguage {
 }
 
 impl SourceLanguage {
+    /// What Toggle Comment puts before and after a line, if there are comments.
+    pub fn commented_line(&self) -> Option<(&'static str, &'static str)> {
+        let line = self.line_comment.map(|comment| (comment.sign, ""));
+        line.or_else(|| (self.block_comment).map(|comment| (comment.open, comment.close)))
+    }
+
     /// The keys it is found by: its name, and what recognizes its files.
     fn keys(&self) -> impl Iterator<Item = String> {
-        let of = |kind: &'static str, names: &'static [&'static str]| {
-            names.iter().map(move |name| format!("{kind}:{name}"))
-        };
         std::iter::once(format!("source-language:{}", self.name))
-            .chain(of("source-extension", self.extensions))
-            .chain(of("source-file", self.file_names))
-            .chain(of("source-interpreter", self.interpreters))
+            .chain(keys_of("source-extension", self.extensions))
+            .chain(keys_of("source-file", self.file_names))
+            .chain(keys_of("source-interpreter", self.interpreters))
     }
 }
 
-/// The Editor's language registry. Contributions become visible together at
+fn keys_of(kind: &'static str, names: &'static [&'static str]) -> impl Iterator<Item = String> {
+    names.iter().map(move |name| format!("{kind}:{name}"))
+}
+
+/// Whether `name` can be that of a file or a program, without a folder.
+fn is_file_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\', '\0'])
+}
+
+/// The registry of all languages, which the Editor owns. Contributions become visible together at
 /// activation commit and are removed together at shutdown.
 pub struct SourceLanguages(Registry<Rc<SourceLanguage>>);
 
@@ -120,6 +217,7 @@ impl SourceLanguages {
                     byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte)
                 })
         };
+        let is_sign = |sign: &str| !sign.is_empty() && !sign.contains(char::is_whitespace);
         let names = [language.file_names, language.interpreters];
         if !valid_name(language.name)
             || language.name == "text"
@@ -128,11 +226,19 @@ impl SourceLanguages {
                 .extensions
                 .iter()
                 .any(|extension| extension.is_empty() || extension.contains(['.', '/', '\\', '\0']))
-            || (names.into_iter().flatten())
-                .any(|name| name.is_empty() || name.contains(['/', '\\', '\0']))
-            || language
-                .line_comment
-                .is_some_and(|token| token.is_empty() || token.chars().any(char::is_whitespace))
+            || !(names.into_iter().flatten()).all(|name| is_file_name(name))
+            || language.line_comment.is_some_and(|comment| {
+                !is_sign(comment.sign)
+                    || (comment.documentation.iter())
+                        .any(|start| !is_sign(start) || !start.starts_with(comment.sign))
+            })
+            || (language.block_comment)
+                .is_some_and(|comment| !is_sign(comment.open) || !is_sign(comment.close))
+            || (language.quoted.iter()).any(|quoted| {
+                !is_sign(quoted.open)
+                    || !is_sign(quoted.close)
+                    || quoted.fence.is_some_and(|fence| !fence.is_ascii())
+            })
             || language
                 .closing_pairs
                 .iter()
@@ -145,6 +251,27 @@ impl SourceLanguages {
         }
         let keys = language.keys().collect();
         self.0.register_keys(cx, keys, Rc::new(language))
+    }
+
+    /// Lets files with one of `names` have a language that another module registered,
+    /// until the contributor stops. For a tool whose files are written in a common language.
+    /// The contributor must depend on the registry owner and on the module of the language.
+    /// A name that is already taken is rejected.
+    pub fn register_file_names(
+        &self,
+        cx: &mut ActivationContext<'_>,
+        language: &str,
+        names: &'static [&'static str],
+    ) -> Result<(), ActivationError> {
+        let known = (self.get(language))
+            .ok_or_else(|| ActivationError::new(format!("no source language `{language}`")))?;
+        if !names.iter().all(|name| is_file_name(name)) {
+            return Err(ActivationError::new(format!(
+                "invalid file name for `{language}`"
+            )));
+        }
+        self.0
+            .register_keys(cx, keys_of("source-file", names).collect(), known)
     }
 
     /// All languages, by name.
@@ -245,7 +372,7 @@ mod tests {
         SourceLanguage {
             name,
             extensions,
-            line_comment: Some("#"),
+            line_comment: Some(LineComment::new("#")),
             ..SourceLanguage::default()
         }
     }
@@ -309,6 +436,59 @@ mod tests {
         }
         for text in ["", "#!", "#!/usr/bin/env", "#!/bin/other", "script"] {
             assert_eq!(of("run", text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_module_adds_its_files_to_the_language_of_another() {
+        let platform = Platform::builder()
+            .module(Editor)
+            .module(Adapter {
+                id: "test.a-language",
+                depends_on_editor: true,
+                activate: |languages, cx| languages.register(cx, language("script", &["scr"])),
+            })
+            .module(Adapter {
+                id: "test.b-tool",
+                depends_on_editor: true,
+                activate: |languages, cx| {
+                    let unknown = languages.register_file_names(cx, "other", &["Tool.lock"]);
+                    assert!(unknown.is_err());
+                    assert!((languages.register_file_names(cx, "script", &["a/b"])).is_err());
+                    languages.register_file_names(cx, "script", &["Tool.lock"])
+                },
+            })
+            .build();
+        let languages = platform.services().get::<SourceLanguages>().unwrap();
+        let of_tool = || languages.for_path(Path::new("project/Tool.lock"));
+        assert!(Rc::ptr_eq(
+            &of_tool().unwrap(),
+            &languages.get("script").unwrap()
+        ));
+        assert_eq!(languages.all().len(), 1);
+        assert_eq!(
+            languages.contributor("script").unwrap().as_str(),
+            "test.a-language"
+        );
+        drop(platform.begin_shutdown());
+        assert!(of_tool().is_none());
+    }
+
+    #[test]
+    fn a_comment_is_for_the_documentation_unless_its_sign_goes_on() {
+        let comment = LineComment {
+            documentation: &["///", "//!"],
+            ..LineComment::new("//")
+        };
+        for (line, start) in [
+            ("// a", Some("//")),
+            ("/// a", Some("///")),
+            ("///", Some("///")),
+            ("//! a", Some("//!")),
+            ("//// a", Some("//")),
+            ("/ a", None),
+        ] {
+            assert_eq!(comment.start_of(line), start, "{line}");
         }
     }
 

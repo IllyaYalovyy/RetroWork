@@ -34,6 +34,7 @@ use lsp_types::{
         References, Rename, Request as _, WillRenameFiles, WorkspaceSymbolRequest,
     },
 };
+use retrowork_editor::SourceLanguages;
 use retrowork_host::{
     RawPath,
     task::{ProcessSpec, STDERR_TAIL_LINES},
@@ -66,6 +67,10 @@ use crate::{
 
 /// Requests one server may have waiting for an answer. More are refused.
 pub const MAX_PENDING_REQUESTS: usize = 64;
+
+/// The part of a text that is read for the program that runs it, in characters. Linux
+/// itself reads no more of the first line.
+const MAX_FIRST_LINE: usize = 256;
 
 /// How long an interactive request waits when the server has reported no work.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
@@ -244,7 +249,9 @@ type Reply = Box<dyn FnOnce(Result<Answered, RequestError>, &mut CommandContext<
 type Finished = (Reply, Result<Answered, RequestError>);
 /// Closed files that a request needs open, with their exact texts, and the process that
 /// it is for.
-type Overlay = (u64, Vec<(PathBuf, ropey::Rope)>);
+type Overlay = (u64, Vec<(PathBuf, Rope)>);
+/// The same with the name of the language of each file.
+type NamedOverlay = (u64, Vec<(PathBuf, &'static str, Rope)>);
 
 /// Names a server: its adapter and the folder that it analyses.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,7 +477,7 @@ impl Server {
             crate::window::assist::replace::METHOD => (caps.experimental.as_ref())
                 .is_some_and(|caps| caps.get("ssr") == Some(&true.into())),
             SemanticTokensFullRequest::METHOD => {
-                self.spec.language_id == "rust"
+                self.spec.has_semantic_colors()
                     && crate::window::semantic::full_options(caps).is_some()
             }
             GotoDefinition::METHOD => matches!(
@@ -617,7 +624,7 @@ impl Server {
         &mut self,
         id: i32,
         question: Question,
-        overlay: Option<Overlay>,
+        overlay: Option<NamedOverlay>,
         reply: Reply,
         output: &OutputLog,
     ) -> Result<RequestHandle, RequestError> {
@@ -637,12 +644,12 @@ impl Server {
                 return Err(busy);
             }
             let mut messages = Vec::with_capacity(files.len() + 1);
-            for (path, text) in files {
+            for (path, language, text) in files {
                 let uri = file_uri(&path).ok_or(RequestError::NotServed)?;
                 uris.push(uri.clone());
                 messages.push(Outgoing::Open {
                     uri,
-                    language: self.spec.language_id.clone(),
+                    language: language.to_owned(),
                     version: crate::window::edits::OVERLAY_VERSION,
                     text: EditorText(text),
                 });
@@ -816,6 +823,8 @@ struct Tracked {
     /// Whether that folder was looked for at least once.
     is_placed: bool,
     candidate: Option<Candidate>,
+    /// The name of its language. Empty if no server handles that.
+    language: &'static str,
     /// The server that handles it; `None` if none does.
     server: Option<usize>,
     uri: Option<Uri>,
@@ -1054,12 +1063,13 @@ type OpenProjectNames = Rc<dyn Fn() -> Vec<(PathBuf, String)>>;
 /// The language servers of the application, offered as a service.
 ///
 /// Adapters register a [`ServerSpec`] with [`Self::register`]. When a
-/// document with an editing session is open whose file a spec handles, the
+/// document with an editing session is open whose language a spec handles, the
 /// server for the file's root folder is started, and the document's text is
 /// sent to it whenever it changes: full text, with a version that grows with
 /// every change. Read-only documents have no session and are not sent.
 pub struct LanguageServers {
     specs: Registry<Rc<ServerSpec>>,
+    languages: Rc<SourceLanguages>,
     project_names: Registry<OpenProjectNames>,
     /// The computer with the files of the projects.
     host: Host,
@@ -1069,9 +1079,10 @@ pub struct LanguageServers {
 }
 
 impl LanguageServers {
-    pub(crate) fn new(cx: &ActivationContext<'_>) -> Self {
-        Self {
+    pub(crate) fn new(cx: &ActivationContext<'_>) -> Result<Self, ActivationError> {
+        Ok(Self {
             specs: Registry::new(cx.module().clone()),
+            languages: cx.require_service()?,
             project_names: Registry::new(cx.module().clone()),
             host: cx.host(),
             inbox: cx.inbox(),
@@ -1081,7 +1092,7 @@ impl LanguageServers {
                 }
             })),
             state: RefCell::default(),
-        }
+        })
     }
 
     /// The computer with the files of the projects.
@@ -1485,7 +1496,7 @@ impl LanguageServers {
         Ok(inspect(server))
     }
 
-    /// Supplies the negotiated Rust token legend for the selected semantic epoch.
+    /// Supplies the negotiated token legend for the selected semantic epoch.
     pub(crate) fn semantic_format(
         &self,
         document: DocumentId,
@@ -1494,7 +1505,7 @@ impl LanguageServers {
         let state = self.state.borrow();
         let tracked = state.documents.get(&document)?;
         let server = state.servers.get(tracked.server?)?;
-        if server.spec.language_id != "rust" || server.semantic_epoch() != epoch {
+        if server.semantic_epoch() != epoch {
             return None;
         }
         let options = crate::window::semantic::full_options(&server.capabilities)?;
@@ -1653,6 +1664,13 @@ impl LanguageServers {
                 }
             }
         }
+        let overlay = overlay.map(|(generation, files)| {
+            let named = files.into_iter().map(|(path, text)| {
+                let language = self.language_of(&path, &text);
+                (path, language.unwrap_or(tracked.language), text)
+            });
+            (generation, named.collect())
+        });
         let question = Question {
             document: Some((document, tracked.path.clone(), revision)),
             method: method.to_owned(),
@@ -2116,8 +2134,9 @@ impl LanguageServers {
                         let path = tab.backing_file()?;
                         let workspace = match state.documents.get(&tab.id) {
                             Some(tracked) => tracked.may_belong(&state.roots, root),
-                            None => (self.handles_extension(path))
-                                .is_some_and(|spec| spec.resolves_workspaces()),
+                            None => (file_session(tab))
+                                .and_then(|session| self.spec_of(&session))
+                                .is_some_and(|(spec, _)| spec.resolves_workspaces()),
                         };
                         workspace.then(|| (tab.id, path.to_owned()))
                     })
@@ -2644,7 +2663,7 @@ impl LanguageServers {
             .get(&id)
             .map_or(0, |tracked| tracked.version);
         clear_diagnostics(session);
-        let spec = self.handles_extension(&path);
+        let (spec, language) = self.spec_of(session).unzip();
         let candidate = (dependency_root.clone().zip(spec.clone()))
             .map(|(root, spec)| Candidate::new(spec, root));
         let sought = spec.filter(|_| dependency_root.is_none() && !session.is_read_only());
@@ -2658,6 +2677,7 @@ impl LanguageServers {
                 sought,
                 is_placed: false,
                 candidate,
+                language: language.unwrap_or_default(),
                 server: None,
                 uri,
                 generation: 0,
@@ -2761,7 +2781,7 @@ impl LanguageServers {
         let message = if opened {
             Outgoing::Open {
                 uri,
-                language: server.spec.language_id.clone(),
+                language: tracked.language.to_owned(),
                 version,
                 text: EditorText(text.clone()),
             }
@@ -2790,10 +2810,30 @@ impl LanguageServers {
         }
     }
 
-    pub(crate) fn handles_extension(&self, path: &Path) -> Option<Rc<ServerSpec>> {
-        let extension = path.extension()?.to_str()?;
-        self.specs()
-            .find(|spec| spec.extensions.iter().any(|known| known == extension))
+    /// The name of the language of a file with this text.
+    fn language_of(&self, path: &Path, text: &Rope) -> Option<&'static str> {
+        // Only the first line counts, which can be the whole of a large file.
+        let start: String = text.chars().take(MAX_FIRST_LINE).collect();
+        Some(self.languages.for_file(path, &start)?.name)
+    }
+
+    /// The server for a file with this text, and the name of its language.
+    pub(crate) fn spec_for(
+        &self,
+        path: &Path,
+        text: &Rope,
+    ) -> Option<(Rc<ServerSpec>, &'static str)> {
+        let language = self.language_of(path, text)?;
+        let spec = (self.specs()).find(|spec| spec.languages.iter().any(|it| it == language))?;
+        Some((spec, language))
+    }
+
+    /// The same for the file of a document.
+    pub(crate) fn spec_of(
+        &self,
+        session: &DocumentSession,
+    ) -> Option<(Rc<ServerSpec>, &'static str)> {
+        self.spec_for(&session.path(), &session.text())
     }
 
     /// Reuses or starts the server for this adapter and resolved root.

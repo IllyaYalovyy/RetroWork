@@ -46,10 +46,11 @@
 //!   and `editor.continue-comments`. What they say about a source reaches the front
 //!   end in its [`SourceStyle`](retrowork_platform::SourceStyle);
 //! - clean ends of lines in a file that is saved, with `editor.trim-line-ends` and
-//!   `editor.final-line-break`. A `rustfmt.toml` or `.editorconfig` value for the
-//!   file takes precedence over these settings and those for the indentation. The
-//!   files are read when a document loads and when one of them is saved in the
-//!   editor, not when another program changes them.
+//!   `editor.final-line-break`. An `.editorconfig` value for the file takes precedence
+//!   over these settings and those for the indentation, and what the formatter of its
+//!   language does with the indentation comes before both. The files with that are read
+//!   when a document loads and when one of them is saved in the editor, not when
+//!   another program changes them.
 //!
 //! Files are read, watched and written beside them, by works that the documents ask
 //! for. The window never waits for one, so a document appears before its text does.
@@ -57,8 +58,9 @@
 //! Other modules need only [`open_source`] and a dependency on [`MODULE_ID`].
 //! One that must load a file before it knows the place calls
 //! [`open_source_file`] and then [`reveal_source`].
-//! Language adapters register file extensions and editing rules with
-//! [`SourceLanguages`].
+//! Language adapters describe their language once with [`SourceLanguages`], for the
+//! editor, the language servers and the brackets, and share how to read the settings of
+//! its formatter with [`share_formatter_settings`].
 
 #![cfg_attr(not(test), deny(clippy::disallowed_methods, clippy::disallowed_types))]
 
@@ -71,6 +73,7 @@ mod works;
 #[cfg(feature = "window")]
 pub use window::*;
 
+pub use file_config::{FormatterIndentation, FormatterSettings, share_formatter_settings};
 pub use found_line::FoundLine;
 use retrowork_host::work::Works;
 

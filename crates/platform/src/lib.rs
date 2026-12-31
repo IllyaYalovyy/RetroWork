@@ -217,7 +217,9 @@ pub use {
         NameRequest, NewPathRequest, OutputLog, PathRequest, Question, ResourceChange,
         SavePathRequest, Shell, Trace, TraceEvent,
     },
-    source_language::{ClosingPair, SourceLanguage, SourceLanguages},
+    source_language::{
+        BlockComment, ClosingPair, LineComment, Quoted, SourceLanguage, SourceLanguages,
+    },
     state::{PersistedState, SavedTabs, WindowSize},
 };
 

@@ -1370,7 +1370,7 @@ impl Assist {
             .filter(|operation| matches!(operation, Operation::Create(_) | Operation::Rename(..)));
         match (new.next(), new.next()) {
             (Some(Operation::Create(path)), None)
-                if self.servers.handles_extension(path).is_some() =>
+                if self.servers.spec_for(path, &ropey::Rope::new()).is_some() =>
             {
                 Some(path.clone())
             }

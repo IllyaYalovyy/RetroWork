@@ -12,17 +12,7 @@ anstyle = { workspace = true }
 lsp-types = { workspace = true }
 semver = { workspace = true }
 futures = { workspace = true }
-# Incremental Tree-sitter highlighting of the files a Rust project holds.
-gpui = { workspace = true, features = [
-    "tree-sitter-bash",
-    "tree-sitter-diff",
-    "tree-sitter-html",
-    "tree-sitter-make",
-    "tree-sitter-markdown",
-    "tree-sitter-rust",
-    "tree-sitter-toml",
-    "tree-sitter-yaml",
-] }
+gpui = { workspace = true }
 similar = "=2.7.0"
 retrowork-platform = { workspace = true, features = ["window"] }
 serde = { workspace = true }
@@ -37,8 +27,9 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "s
 
 [dev-dependencies]
 retrowork-host = { workspace = true, features = ["test-support"] }
-# GPUI's headless test platform, for unit tests of the editor lifecycle.
-gpui = { workspace = true, features = ["test-support"] }
+# GPUI's headless test platform, for unit tests of the editor lifecycle, and the grammar
+# of the texts in them. The application chooses its own grammars.
+gpui = { workspace = true, features = ["test-support", "tree-sitter-rust"] }
 tempfile = { workspace = true }
 
 [lints]

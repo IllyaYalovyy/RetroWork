@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_editor::{DOCUMENT_SOURCE, EditorModule};
+use retrowork_editor::{DOCUMENT_SOURCE, EditorModule, SourceLanguage, SourceLanguages};
 use retrowork_host::{
     files::{Access, Files, Guarded, Paused},
     place::Place,
@@ -38,7 +38,9 @@ use retrowork_platform::{
     FixPart, FocusTarget, MenuId, Module, ModuleManifest, NameKind, OpenRequest, OpenedDocument,
     PathRequest, Platform, RelatedInformation, RowKind, Severity, Shell, SourceChoiceEvent,
     StatusProgress, TableModel, TextPoint, TreeModel, TreeNode, ViewContent, ViewEvent, ViewId,
-    ViewLocation, ViewProvider, ViewTarget, counted,
+    ViewLocation, ViewProvider, ViewTarget,
+    brackets::matching_bracket,
+    counted,
     document_session::{Diagnostic, DocumentSession, SourceEdit, SourceEvent},
     here,
     review::{FileLine, ReviewEvent, ReviewUse, ReviewUses},
@@ -59,7 +61,8 @@ fn fake_root(files: &Files, file: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// An adapter that registers the fake server for `.fake` files.
+/// An adapter that registers a language with the fake server for it, which serves shell
+/// scripts, too.
 struct FakeAdapter {
     name: &'static str,
     language: &'static str,
@@ -81,9 +84,12 @@ impl FakeAdapter {
 
 impl Module for FakeAdapter {
     fn manifest(&self) -> ModuleManifest {
-        ModuleManifest::bundled("test.fake", "Fake", Version::new(1, 0, 0)).depends_on(
-            Dependency::literal(retrowork_language_server::MODULE_ID, "^0.1"),
-        )
+        ModuleManifest::bundled("test.fake", "Fake", Version::new(1, 0, 0))
+            .depends_on(Dependency::literal(
+                retrowork_language_server::MODULE_ID,
+                "^0.1",
+            ))
+            .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn works(&self, works: &mut Works) {
@@ -91,6 +97,16 @@ impl Module for FakeAdapter {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let language = SourceLanguage {
+            name: self.language,
+            extensions: match self.language {
+                "rust" => &["rs"],
+                _ => &["fake"],
+            },
+            file_names: &["Fakefile"],
+            ..SourceLanguage::default()
+        };
+        (cx.require_service::<SourceLanguages>()?).register(cx, language)?;
         let servers: Rc<LanguageServers> = cx.require_service()?;
         servers.register(
             cx,
@@ -99,15 +115,7 @@ impl Module for FakeAdapter {
                 workspace_command: None,
                 reload_request: self.reload_request,
                 name: self.name.into(),
-                language_id: self.language.into(),
-                extensions: vec![
-                    if self.language == "rust" {
-                        "rs"
-                    } else {
-                        "fake"
-                    }
-                    .into(),
-                ],
+                languages: vec![self.language.into(), "bash".into()],
                 program: self.program.clone(),
                 args: self.args.clone(),
                 // The mode is what `project.fake` says, `test` when empty.
@@ -2104,6 +2112,51 @@ fn a_server_that_stops_reading_delays_changes_without_losing_the_latest_text() {
     );
 }
 
+#[test]
+fn a_file_is_served_by_its_name_or_first_line_as_in_the_editor() {
+    const SCRIPT: &str = "#!/bin/bash\nrun() { echo \")\" ')' # )\n}\n";
+    let project = Project::new();
+    for (name, text) in [
+        ("deploy", SCRIPT),
+        ("Fakefile", "two"),
+        ("LICENSE", "three"),
+    ] {
+        fs::write(project.file(name), text).unwrap();
+    }
+    let mut platform = project.platform(&[]);
+    for name in ["LICENSE", "Fakefile", "deploy"] {
+        open(&mut platform, &project.file(name));
+    }
+    settle_log(&mut platform, &project, "both files are opened", |log| {
+        let opened = log
+            .iter()
+            .filter(|it| it["method"] == "textDocument/didOpen");
+        opened.count() == 2
+    });
+    let mut opened: Vec<_> = (project.received_of("textDocument/didOpen").iter())
+        .map(|message| {
+            let document = &message["params"]["textDocument"];
+            (document["uri"].clone(), document["languageId"].clone())
+        })
+        .collect();
+    opened.sort_by_key(|(uri, _)| uri.to_string());
+    assert_eq!(
+        opened,
+        [
+            (json!(project.uri("Fakefile")), json!("fake")),
+            (json!(project.uri("deploy")), json!("bash")),
+        ]
+    );
+
+    let languages = platform.services().get::<SourceLanguages>().unwrap();
+    let script = languages.for_file(&project.file("deploy"), SCRIPT).unwrap();
+    let open = SCRIPT.find('{').unwrap();
+    assert_eq!(
+        matching_bracket(&script, SCRIPT, open),
+        Some((open, SCRIPT.rfind('}').unwrap()))
+    );
+}
+
 /// Registers the fake server a second time under the same name.
 struct DuplicateAdapter;
 
@@ -2123,8 +2176,7 @@ impl Module for DuplicateAdapter {
                 workspace_command: None,
                 reload_request: None,
                 name: "fake".into(),
-                language_id: "fake".into(),
-                extensions: vec!["fake".into()],
+                languages: vec!["fake".into()],
                 program: FAKE.into(),
                 args: Vec::new(),
                 initialization_options: Rc::new(|_, _| Value::Null),

@@ -7,11 +7,11 @@
 use crate::{
     DOCUMENT_SOURCE, FormatResult, MAX_SOURCE_BYTES, SaveFormatters, SourceLanguage,
     SourceLanguages,
-    file_config::{FileConfig, is_config_file},
+    file_config::{FileConfig, FormatterSettings, is_config_file},
     window::{
         commands,
         history::History,
-        settings::{FileRules, RulesOf},
+        settings::{Decided, FileRules, RulesOf},
     },
     works::{
         Contents, FindAlias, Found, LookAtDestination, LookAtSource, MoveFiles, ReadConfig,
@@ -332,6 +332,7 @@ struct Shared {
     /// Remembers where jumps to the documents came from.
     history: Rc<History>,
     languages: Rc<SourceLanguages>,
+    formatters: Vec<FormatterSettings>,
     host: Host,
     /// Tells when their files change.
     watching: Running<Follow>,
@@ -364,6 +365,7 @@ impl SourceFactory {
             rules_of,
             history,
             languages,
+            formatters: host.shared(),
             host,
             watching,
         }))
@@ -441,8 +443,8 @@ struct SourceDocument {
     looks_later: Cell<bool>,
     /// The path at which changes of the file are told.
     watched: RefCell<Option<PathBuf>>,
-    /// What the configuration files decided for the file.
-    config: RefCell<FileConfig>,
+    /// What the configuration files and the language decided for the file.
+    decided: RefCell<Decided>,
     reading_config: RefCell<Option<Running>>,
     text: RefCell<Arc<str>>,
     hint: RefCell<String>,
@@ -477,7 +479,7 @@ impl SourceDocument {
                 looking: RefCell::new(None),
                 looks_later: Cell::new(false),
                 watched: RefCell::new(None),
-                config: RefCell::default(),
+                decided: RefCell::default(),
                 reading_config: RefCell::new(None),
                 text: RefCell::new(Arc::from("")),
                 hint: RefCell::new(LOADING.into()),
@@ -621,12 +623,15 @@ impl SourceDocument {
 
     /// Takes over what the configuration files decide for the file at `path`.
     fn set_config(&self, path: &Path, config: FileConfig, shell: &Shell) {
-        for problem in &config.problems {
+        let language = self.language(path, &self.text.borrow());
+        let of_formatter = (config.formatters.iter())
+            .filter(|found| (language.as_ref()).is_some_and(|it| it.name == found.language))
+            .flat_map(|found| &found.problems);
+        for problem in config.problems.iter().chain(of_formatter) {
             shell.output().append(problem, Tone::Warning);
         }
-        let language = self.language(path, &self.text.borrow());
-        let convention = language.and_then(|language| language.indentation);
-        *self.config.borrow_mut() = config.or_convention(convention);
+        *self.decided.borrow_mut() =
+            Decided::new(&config, language.as_deref(), &self.shared.formatters);
     }
 
     /// Reads the configuration files again.
@@ -643,7 +648,7 @@ impl SourceDocument {
 
     /// How the file is shown and saved.
     fn rules(&self) -> FileRules {
-        (self.shared.rules_of)(&self.config.borrow())
+        (self.shared.rules_of)(&self.decided.borrow())
     }
 
     /// The language of a text at `path`, unless it is too long to be edited.
@@ -893,7 +898,7 @@ impl SourceDocument {
             let formatter = registry
                 .values()
                 .into_iter()
-                .find(|entry| entry.call(|it| it.enabled(&path)).unwrap_or_default())?;
+                .find(|entry| entry.call(|it| it.enabled(&session)).unwrap_or_default())?;
             Some((tab.id, formatter))
         });
         let write = Write {
@@ -901,6 +906,7 @@ impl SourceDocument {
             path: path.clone(),
             aliases,
             change: None,
+            is_config: is_config_file(&path, &self.shared.formatters),
         };
         let host = self.shared.host.clone();
         let Some((document, formatter)) = formatter else {
@@ -1282,6 +1288,7 @@ impl SourceDocument {
             path: path.to_owned(),
             aliases: Vec::new(),
             change: Some(change),
+            is_config: is_config_file(path, &self.shared.formatters),
         };
         write.start(save, &self.shared.host);
         self.hint.borrow_mut().clear();
@@ -1305,6 +1312,8 @@ struct Write {
     aliases: Vec<PathBuf>,
     /// Gives the document its new path with Save As.
     change: Option<ResourceChange>,
+    /// Whether other files follow what is in this one.
+    is_config: bool,
 }
 
 impl Write {
@@ -1315,6 +1324,7 @@ impl Write {
             path,
             aliases,
             change,
+            is_config,
         } = self;
         let question = SaveSource {
             save: save.request(),
@@ -1329,7 +1339,7 @@ impl Write {
                 let message = format!("Cannot save {}: {reason}", path.display());
                 cx.shell.report_failure(message);
             }
-            if succeeded && is_config_file(&path) {
+            if succeeded && is_config {
                 broadcast(ConfigFileSaved, cx);
             }
             if let Some(change) = change {

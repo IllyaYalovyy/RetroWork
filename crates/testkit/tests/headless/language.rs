@@ -29,6 +29,7 @@ impl Module for MissingServer {
             retrowork_language_server::MODULE_ID,
             "^0.1",
         ))
+        .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
     }
 
     fn works(&self, works: &mut Works) {
@@ -36,6 +37,12 @@ impl Module for MissingServer {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
+        let fake = SourceLanguage {
+            name: "fake",
+            extensions: &["fake"],
+            ..SourceLanguage::default()
+        };
+        (cx.require_service::<SourceLanguages>()?).register(cx, fake)?;
         let servers: Rc<retrowork_language_server::LanguageServers> = cx.require_service()?;
         servers.register(
             cx,
@@ -44,8 +51,7 @@ impl Module for MissingServer {
                 workspace_command: None,
                 reload_request: None,
                 name: MISSING.into(),
-                language_id: "fake".into(),
-                extensions: vec!["fake".into()],
+                languages: vec!["fake".into()],
                 program: "/nonexistent/retrowork-language-server".into(),
                 args: Vec::new(),
                 initialization_options: std::rc::Rc::new(|_, _| serde_json::Value::Null),
@@ -186,6 +192,88 @@ fn rust_modules() -> PlatformBuilder {
         .module(retrowork_cargo::CargoModule)
         .module(retrowork_language_server::LanguageServerModule)
         .module(retrowork_rust::RustModule)
+}
+
+/// A shell script without an extension.
+const SCRIPT: &str = "#!/bin/bash\n# don't } {\nrun() {\n    echo \"a } b\" 'c }' ${#list}\n}\n";
+
+#[gpui::test]
+fn indentation_and_brackets_follow_the_language_of_each_file(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = directory.path().join("settings.toml");
+    fs::write(&settings, "[editor]\ntab-width = 2\n").unwrap();
+    let project = directory.path().join("project");
+    let hard = project.join("hard");
+    let wide = project.join("wide");
+    fs::create_dir_all(&hard).unwrap();
+    fs::create_dir_all(&wide).unwrap();
+    fs::write(hard.join("rustfmt.toml"), "hard_tabs = true\n").unwrap();
+    fs::write(wide.join(".editorconfig"), "[*.rs]\nindent_size = 3\n").unwrap();
+    let files = [
+        project.join("plain.rs"),
+        hard.join("hard.rs"),
+        wide.join("wide.rs"),
+    ];
+    for file in &files {
+        fs::write(file, "").unwrap();
+    }
+    let script = project.join("deploy");
+    fs::write(&script, SCRIPT).unwrap();
+    let lock = project.join("Cargo.lock");
+    fs::write(&lock, "version = 4\n").unwrap();
+    let mut platform = rust_modules()
+        .module(retrowork_workbench::views::WorkbenchModule)
+        .user_settings(&settings)
+        .build();
+    for path in files.iter().chain([&script, &lock]) {
+        platform.shell_mut().open_document(
+            retrowork_platform::DocumentKind::literal(retrowork_editor::DOCUMENT_SOURCE),
+            path.to_str().unwrap(),
+        );
+        platform.flush_requests().unwrap();
+    }
+    let mut driver = Headless::launch(cx, platform);
+    let mut ui = Ui::new(&mut driver);
+    let tab = |file: &Path| format!("doc.tab.projects.source:{}", file.display());
+
+    // The settings: two spaces. Enter after a brace indents one level and
+    // Tab adds another.
+    ui.click(&tab(&files[0])).unwrap();
+    ui.expect_text("doc.indentation", "Spaces: 2 (settings)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "  ", "    ").unwrap();
+    ui.expect_text_contains("doc.position", "Spaces: 2")
+        .unwrap();
+
+    // A rustfmt.toml that asks for hard tabs overrides the spaces setting.
+    ui.click(&tab(&files[1])).unwrap();
+    ui.expect_text("doc.indentation", "Tabs: 2 (rustfmt.toml)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "\t", "\t\t").unwrap();
+
+    // An .editorconfig width overrides the setting's width.
+    ui.click(&tab(&files[2])).unwrap();
+    ui.expect_text("doc.indentation", "Spaces: 3 (.editorconfig)")
+        .unwrap();
+    scenarios::indent_after_brace(&mut ui, "fn f() {", "   ", "      ").unwrap();
+
+    // A script is known by its first line. Brackets in its strings and comments, and the
+    // sign for a length, do not count.
+    ui.click(&tab(&script)).unwrap();
+    ui.expect_text("doc.language", "bash").unwrap();
+    for (place, brackets) in [("3:8", "3:7 5:1"), ("4:14", ""), ("2:10", "")] {
+        ui.press("ctrl-g").unwrap();
+        ui.type_text(place).unwrap();
+        ui.press("enter").unwrap();
+        ui.expect_text("doc.brackets", brackets).unwrap();
+    }
+
+    // The Rust module says that this file is TOML, which the editor describes.
+    ui.click(&tab(&lock)).unwrap();
+    ui.expect_text("doc.language", "toml").unwrap();
+    ui.press("ctrl-/").unwrap();
+    ui.expect_text_contains("doc.source", "# version = 4")
+        .unwrap();
 }
 
 #[gpui::test]

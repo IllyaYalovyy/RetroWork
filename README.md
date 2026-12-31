@@ -1942,8 +1942,8 @@ character inserts the closing one, and typing that closer steps over it;
 a single quote is never paired, as it often starts a lifetime. **Enter** keeps the
 indentation of the line, adds a level after an opening bracket and puts the
 closing bracket on its own line when Enter is pressed between a pair. The
-bracket next to the cursor and its partner get a background; brackets in
-comments, strings and character literals do not count, and a document over
+bracket next to the cursor and its partner get a background, also in JSON and shell
+scripts; brackets in comments and strings do not count, and a document over
 1 MiB is not scanned. See [docs/status.md](docs/status.md).
 
 **File → Reload from Disk** reads a file again without closing its tab.

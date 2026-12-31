@@ -1200,7 +1200,7 @@ mod tests {
         assert_eq!(indentation.to_string(), "Spaces: 4 (settings)");
         indentation.tabs = true;
         indentation.width = 2;
-        indentation.origin = IndentationOrigin::Rustfmt;
+        indentation.origin = IndentationOrigin::Formatter("rustfmt.toml");
         assert_eq!(indentation.to_string(), "Tabs: 2 (rustfmt.toml)");
         indentation.origin = IndentationOrigin::EditorConfig;
         assert_eq!(indentation.to_string(), "Tabs: 2 (.editorconfig)");

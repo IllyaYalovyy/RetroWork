@@ -1,8 +1,10 @@
 //! Optional formatting before the editor writes a source snapshot.
 
-use retrowork_platform::{CommandContext, DocumentId, Registry, TextPoint};
+use retrowork_platform::{
+    CommandContext, DocumentId, Registry, TextPoint, document_session::DocumentSession,
+};
 use ropey::Rope;
-use std::{path::Path, rc::Rc};
+use std::rc::Rc;
 
 /// Replacement text and its cursor, no edits, or the reason formatting failed.
 pub type FormatResult = Result<Option<(Rope, TextPoint)>, String>;
@@ -15,8 +17,8 @@ pub type SaveFormatters = Registry<Rc<dyn SaveFormatter>>;
 
 /// The editor's optional service for formatting an ordinary save.
 pub trait SaveFormatter {
-    /// Whether formatting on save is enabled for this path.
-    fn enabled(&self, path: &Path) -> bool;
+    /// Whether formatting on save is enabled for this document.
+    fn enabled(&self, session: &DocumentSession) -> bool;
 
     /// Formats the current document. Calls `reply` once, including when the
     /// request fails to start, as long as the service remains loaded.

@@ -42,7 +42,7 @@ pub(crate) fn new_file(cx: &mut CommandContext<'_>) -> Result<(), CommandError> 
         .unwrap_or_else(|| PathBuf::from("."));
     cx.shell.choose_new_path(NewPathRequest {
         directory,
-        name: "untitled.rs".into(),
+        name: "untitled".into(),
         command: CommandId::literal(COMMAND_NEW_FILE),
     });
     Ok(())
@@ -339,7 +339,7 @@ fn editable_source(shell: &Shell) -> Result<SourceModel, String> {
     }
 }
 
-/// Toggle Comment needs an editable source in a language with a line comment.
+/// Toggle Comment needs an editable source in a language with comments.
 pub(crate) fn toggle_comment(
     shell: &Shell,
     languages: &crate::SourceLanguages,
@@ -347,8 +347,8 @@ pub(crate) fn toggle_comment(
     let model = editable_source(shell)?;
     let language = model.language.and_then(|name| languages.get(name));
     let (open, close) = language
-        .and_then(|language| Some((language.line_comment?, language.line_comment_end)))
-        .ok_or("This document's language has no known line-comment syntax")?;
+        .and_then(|language| language.commented_line())
+        .ok_or("This document's language has no known comments")?;
     Ok(LineCommand::Edit(LineEdit::ToggleComment(open, close)))
 }
 
@@ -361,7 +361,7 @@ pub(crate) fn join_lines(
     let model = editable_source(shell)?;
     let language = model.language.and_then(|name| languages.get(name));
     let comment = language.and_then(|language| language.line_comment);
-    let edit = LineEdit::Join(comment.unwrap_or_default());
+    let edit = LineEdit::Join(comment);
     Ok(LineCommand::Edit(edit))
 }
 

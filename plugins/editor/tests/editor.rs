@@ -10,14 +10,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_host::files::Guarded;
+use retrowork_host::{files::Guarded, work::Works};
 
 use retrowork_editor::{
     COMMAND_COPY, COMMAND_CUT, COMMAND_DELETE_LINE, COMMAND_DUPLICATE_LINE, COMMAND_FIND,
     COMMAND_FIND_NEXT, COMMAND_FIND_PREVIOUS, COMMAND_GO_TO_LINE, COMMAND_INDENT,
     COMMAND_MOVE_LINE_DOWN, COMMAND_MOVE_LINE_UP, COMMAND_OUTDENT, COMMAND_PASTE, COMMAND_REPLACE,
-    COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE, EditorModule, MENU_EDIT, SourceLanguage,
-    SourceLanguages,
+    COMMAND_TOGGLE_COMMENT, DOCUMENT_SOURCE, EditorModule, FormatterIndentation, FormatterSettings,
+    LineComment, MENU_EDIT, SourceLanguage, SourceLanguages, share_formatter_settings,
 };
 use retrowork_platform::{
     ActivationContext, ActivationError, CommandError, CommandId, Dependency, DesktopRequest,
@@ -45,13 +45,29 @@ fn platform() -> Platform {
     platform
 }
 
-/// Supplies the Rust file mapping and comment token in an Editor-only test.
+/// Supplies the Rust file mapping and comment token in an Editor-only test, and a
+/// formatter with settings of its own.
 struct RustEditorRules;
 
 impl Module for RustEditorRules {
     fn manifest(&self) -> ModuleManifest {
         ModuleManifest::bundled("test.rust", "Rust", semver::Version::new(0, 1, 0))
             .depends_on(Dependency::literal(retrowork_editor::MODULE_ID, "^0.1"))
+    }
+
+    fn works(&self, works: &mut Works) {
+        let settings = FormatterSettings {
+            language: "rust",
+            files: &["format.conf"],
+            read: |text| match text {
+                "spaces" => Ok(FormatterIndentation {
+                    tabs: Some(false),
+                    ..FormatterIndentation::default()
+                }),
+                _ => Err("it says nothing".to_owned()),
+            },
+        };
+        share_formatter_settings(works, settings);
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
@@ -61,7 +77,7 @@ impl Module for RustEditorRules {
             SourceLanguage {
                 name: "rust",
                 extensions: &["rs"],
-                line_comment: Some("//"),
+                line_comment: Some(LineComment::new("//")),
                 ..SourceLanguage::default()
             },
         )
@@ -124,7 +140,7 @@ fn new_and_open_file_use_pickers_without_an_active_document() {
     let Some(PathRequest::New(prompt)) = platform.shell_mut().take_path_request() else {
         panic!("expected a new file picker");
     };
-    assert_eq!(prompt.name, "untitled.rs");
+    assert_eq!(prompt.name, "untitled");
     assert!(platform.shell().documents().is_empty());
 
     let existing = directory.path().join("tool.src");
@@ -349,7 +365,7 @@ impl Module for BadFormatter {
 }
 
 impl retrowork_editor::SaveFormatter for BadFormatter {
-    fn enabled(&self, _: &Path) -> bool {
+    fn enabled(&self, _: &DocumentSession) -> bool {
         true
     }
 
@@ -2479,6 +2495,7 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
     fs::write(&notes, "notes\n").unwrap();
     let mut platform = Platform::builder()
         .module(EditorModule)
+        .module(RustEditorRules)
         .user_settings(&settings)
         .build();
 
@@ -2524,10 +2541,10 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
     );
     assert_eq!(style_of(&platform, main_id).font_size, 16);
 
-    // rustfmt.toml decides for Rust files, .editorconfig for all files, and
+    // The formatter decides for Rust files, .editorconfig for all files, and
     // each part left open comes from the next source.
     fs::write(&settings, "[editor]\ntab-width = 3\n").unwrap();
-    fs::write(project.join("rustfmt.toml"), "hard_tabs = false\n").unwrap();
+    fs::write(project.join("format.conf"), "spaces").unwrap();
     fs::write(
         project.join(".editorconfig"),
         "root = true\n[*]\nindent_size = 8\n",
@@ -2547,7 +2564,7 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
     );
     assert_eq!(
         style_of(&platform, other_id).indentation,
-        indentation(8, false, IndentationOrigin::Rustfmt)
+        indentation(8, false, IndentationOrigin::Formatter("format.conf"))
     );
     // The first document read its files before they existed, and keeps that
     // until an indentation file is saved or it loads again.
@@ -2572,11 +2589,11 @@ fn font_and_indentation_follow_settings_and_indentation_files_as_they_change() {
     });
     assert_eq!(
         style_of(&platform, main_id).indentation.origin,
-        IndentationOrigin::Rustfmt
+        IndentationOrigin::Formatter("format.conf")
     );
 
     // A file that cannot be read is reported once and the settings apply.
-    fs::write(project.join("rustfmt.toml"), "hard_tabs = [").unwrap();
+    fs::write(project.join("format.conf"), "wide").unwrap();
     let broken = project.join("broken.rs");
     fs::write(&broken, "").unwrap();
     let broken_id = open_source(&mut platform, &broken);
@@ -2950,7 +2967,7 @@ fn toggle_comment_uses_the_comment_token_of_the_language() {
     let reason = platform.command_disabled_reason(&command(COMMAND_TOGGLE_COMMENT), None);
     assert_eq!(
         reason.as_deref(),
-        Some("This document's language has no known line-comment syntax")
+        Some("This document's language has no known comments")
     );
     assert!(execute(&mut platform, COMMAND_TOGGLE_COMMENT).is_err());
     assert_eq!(platform.shell_mut().take_line_command(), None);

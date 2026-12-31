@@ -167,10 +167,9 @@ pub struct ServerSpec {
     /// Shown to the user and unique among registered servers, such as
     /// `rust-analyzer`.
     pub name: String,
-    /// The protocol's language id of the documents, such as `rust`.
-    pub language_id: String,
-    /// File extensions the server handles, without the dot.
-    pub extensions: Vec<String>,
+    /// The names of the [`SourceLanguage`](retrowork_editor::SourceLanguage)s whose files
+    /// the server handles. The server is told the name of its language with each file.
+    pub languages: Vec<String>,
     /// The program to run; found on `PATH` unless it is a path.
     pub program: String,
     /// Command-line arguments passed to `program`.
@@ -204,6 +203,12 @@ impl ServerSpec {
     fn resolves_workspaces(&self) -> bool {
         self.roots.workspace.is_some()
     }
+
+    /// Whether files of the server get colours by meaning. So far those are only read
+    /// for Rust.
+    fn has_semantic_colors(&self) -> bool {
+        self.languages.iter().any(|language| language == "rust")
+    }
 }
 
 /// The Language Servers module. It opens search results through the Editor
@@ -222,7 +227,7 @@ impl Module for LanguageServerModule {
     }
 
     fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
-        let servers = Rc::new(LanguageServers::new(cx));
+        let servers = Rc::new(LanguageServers::new(cx)?);
         let selected = Rc::new(SelectedServer::default());
         cx.provide(Rc::clone(&servers))?;
         cx.manage(servers.clone());

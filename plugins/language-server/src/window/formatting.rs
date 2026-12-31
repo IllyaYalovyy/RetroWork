@@ -1,6 +1,6 @@
 //! Requests document or selection formatting and applies one checked replacement.
 
-use std::{ops::Range as Bytes, path::Path, rc::Rc};
+use std::{ops::Range as Bytes, rc::Rc};
 
 use lsp_types::{
     DocumentFormattingParams, DocumentRangeFormattingParams, FormattingOptions, Range, TextEdit,
@@ -117,8 +117,8 @@ struct Formatter {
 }
 
 impl SaveFormatter for Formatter {
-    fn enabled(&self, path: &Path) -> bool {
-        self.on_save.get() && self.servers.handles_extension(path).is_some()
+    fn enabled(&self, session: &DocumentSession) -> bool {
+        self.on_save.get() && self.servers.spec_of(session).is_some()
     }
 
     fn format(&self, document: DocumentId, reply: FormatReply, cx: &mut CommandContext<'_>) {
@@ -178,8 +178,8 @@ impl Formatter {
         let path = session.path();
         let rust = self
             .servers
-            .handles_extension(&path)
-            .is_some_and(|spec| spec.name == "rust-analyzer");
+            .spec_of(&session)
+            .is_some_and(|(spec, _)| spec.name == "rust-analyzer");
         let encoding = self.servers.encoding(document);
         let source = session.text();
         let options = FormattingOptions {

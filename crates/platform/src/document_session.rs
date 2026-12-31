@@ -20,22 +20,22 @@ use std::{
     sync::{Arc, Weak},
 };
 
-/// A source token's meaning, independent of the editor's theme.
+/// A source token's meaning, independent of its language and the editor's theme.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SemanticKind {
-    /// A type, struct, enum, trait or alias name.
+    /// The name of a type.
     Type,
-    /// A trait.
-    Trait,
+    /// What several types have in common, such as an interface, a trait or a protocol.
+    Interface,
     /// A function or method.
     Function,
-    /// A macro invocation.
+    /// The use of a macro.
     Macro,
-    /// A mutable binding or reference.
+    /// A variable that is declared as one that changes, or a reference that allows it.
     Mutable,
-    /// A lifetime parameter.
-    Lifetime,
-    /// Code in an `unsafe` context.
+    /// A name for a part of the code itself, such as a label or a lifetime.
+    Label,
+    /// Code whose safety the compiler does not check.
     Unsafe,
     /// What a format string inserts, with its braces.
     Format,
