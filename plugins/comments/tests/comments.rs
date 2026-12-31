@@ -136,6 +136,18 @@ impl Fixture {
     }
 }
 
+/// What the assistant was asked for, as its source in Output tells.
+fn purposes(platform: &Platform) -> Vec<String> {
+    let view = ViewId::literal(retrowork_assistant::VIEW_REQUESTS);
+    let Some(ViewContent::Text(model)) = platform.view_content(&view) else {
+        panic!("the requests are lines of text");
+    };
+    (model.lines.iter().chain(&model.unfinished))
+        .filter(|line| line.text.contains(" · Claude ("))
+        .filter_map(|line| line.text.split(" · ").nth(1).map(str::to_owned))
+        .collect()
+}
+
 /// Runs inbox completions until `condition` holds.
 fn settle(platform: &mut Platform, what: &str, condition: impl Fn(&Platform) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -790,6 +802,7 @@ echo '{"type":"result","structured_output":{"answer":"It `prints`."},"total_cost
     }
     let place = fs::read_to_string(fixture.state.join("place")).unwrap();
     assert_eq!(Path::new(place.trim()), fixture.root);
+    assert_eq!(purposes(&platform), ["Answer to a comment"]);
     // The user has to say something before it can answer again.
     assert!(execute(&mut platform, COMMAND_ASK).is_err());
     end(platform);
@@ -838,6 +851,12 @@ fn a_question_without_an_answer_can_be_asked_again() {
         !process.exists()
     });
     assert_eq!(cards(&platform)[0].entries.len(), 1);
+
+    // The icon in the status bar stops it as the card does.
+    execute(&mut platform, COMMAND_ASK).unwrap();
+    assert!(asked(&platform).is_some());
+    execute(&mut platform, retrowork_assistant::COMMAND_STOP).unwrap();
+    assert_eq!(asked(&platform), None);
 }
 
 /// Remarks on the first line of the first file of each question. The files
@@ -1059,6 +1078,18 @@ fn a_review_goes_on_after_a_failure() {
     platform.wait(Duration::from_millis(200));
     platform.pump();
     assert_eq!(cards(&platform).len(), 2);
+
+    // The icon in the status bar stops it as well, with all its parts.
+    fs::remove_file(fixture.state.join("go")).unwrap();
+    open_dialog(&mut platform);
+    choices(&mut platform);
+    in_dialog(&mut platform, ViewEvent::RowActivate(0)).unwrap();
+    settle(&mut platform, "the question is put", |_| {
+        fixture.questions().len() == 5
+    });
+    execute(&mut platform, retrowork_assistant::COMMAND_STOP).unwrap();
+    assert_eq!(pane(&platform).review, None);
+    assert_eq!(purposes(&platform), ["Review of code"; 5]);
 }
 
 #[test]

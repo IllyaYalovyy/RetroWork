@@ -3,6 +3,7 @@
 
 mod claude;
 mod codex;
+mod requests;
 mod server;
 
 use std::{
@@ -25,6 +26,7 @@ struct Fixture {
 /// A question that needs no files.
 fn topic() -> Topic {
     Topic {
+        purpose: "Test".into(),
         model: Model::Quick,
         instructions: "Be kind.".into(),
         schema: json!({ "type": "object" }),

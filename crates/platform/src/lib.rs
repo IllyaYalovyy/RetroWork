@@ -192,7 +192,8 @@ pub use {
         Followed, InputAction, InputModel, MarkdownModel, NameKind, PropertyModel, QuestionModel,
         Reveal, RowAction, RowKind, RowMark, RunState, SourceChoice, SourceChoiceEvent,
         SourceChoices, SourceModel, SourceStyle, TableColumn, TableModel, TableRow, TextModel,
-        TreeModel, TreeNode, Typed, ViewContent, ViewEvent, ViewProvider, nodes_to, typed_letters,
+        TreeModel, TreeNode, Typed, UnseenLine, ViewContent, ViewEvent, ViewProvider, nodes_to,
+        typed_letters,
     },
     module::{
         ActivationError, Dependency, Extension, Module, ModuleDirectory, ModuleKind,

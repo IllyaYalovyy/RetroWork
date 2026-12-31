@@ -48,7 +48,8 @@ use crate::{
     config_files::{ConfigFiles, Text, TextsAt},
     guard::ModuleGuard,
     host::Host,
-    id::ModuleId,
+    id::{DocumentKind, ModuleId},
+    model::ViewEvent,
     services::ModuleResource,
     shell::Shell,
     text::Tone,
@@ -400,6 +401,24 @@ pub struct Settings {
     project_files: RefCell<Rc<ConfigFiles>>,
     /// Reaches the files of projects, once the settings have started.
     project_host: RefCell<Option<Host>>,
+}
+
+/// Document kind of the Settings document, which the front end provides.
+pub const DOCUMENT_SETTINGS: &str = "workbench.settings";
+/// The only resource of the Settings document.
+pub const SETTINGS_RESOURCE: &str = "all";
+/// The [`ViewEvent::InputAction`] that has the Settings document show the section in its
+/// text, which is the part of the keys before the dot.
+pub const SHOW_SECTION: &str = "show-section";
+
+/// Opens the Settings document with one `section` of the settings, such as `editor`.
+pub fn show_section(section: &str, shell: &mut Shell) {
+    let event = ViewEvent::InputAction {
+        action: SHOW_SECTION.into(),
+        text: section.into(),
+    };
+    let kind = DocumentKind::literal(DOCUMENT_SETTINGS);
+    shell.open_document_with_event(kind, SETTINGS_RESOURCE, event);
 }
 
 impl Settings {

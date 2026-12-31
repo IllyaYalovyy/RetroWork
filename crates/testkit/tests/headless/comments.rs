@@ -254,6 +254,87 @@ fn a_question_in_a_comment_is_answered_there(cx: &mut TestAppContext) {
     ui.click(&id("row.0.asked.stop")).unwrap();
     ui.expect_absent(&id("row.0.asked")).unwrap();
     ui.visible(&id("row.0.ask")).unwrap();
+
+    // The icon in the status bar leads to what was asked, and its menu stops it.
+    const ICON: &str = "status.assistant";
+    ui.expect_tooltip(ICON, "The assistant is idle").unwrap();
+    ui.expect_absent("status.assistant.spinner").unwrap();
+    ui.click(&id("row.0.ask")).unwrap();
+    ui.visible("status.assistant.spinner").unwrap();
+    ui.expect_tooltip(ICON, "Answer to a comment: Claude (sonnet)")
+        .unwrap();
+    ui.click(ICON).unwrap();
+    ui.expect_text("view.output.action.output.source", "Assistant")
+        .unwrap();
+    ui.expect_focused("view.assistant.requests.lines").unwrap();
+    ui.press("ctrl-f").unwrap();
+    ui.type_text("Really?").unwrap();
+    ui.expect_text("view.assistant.requests.find.count", "1/2")
+        .unwrap();
+    ui.press("escape").unwrap();
+    ui.expect_text("view.assistant.requests.lines", "Really?")
+        .unwrap();
+    ui.right_click(ICON).unwrap();
+    ui.click("menu.assistant.menu.stop").unwrap();
+    ui.expect_absent("status.assistant.spinner").unwrap();
+    ui.expect_absent(&id("row.0.asked")).unwrap();
+    ui.visible(&id("row.0.ask")).unwrap();
+
+    // The menu opens the settings with those of the assistant.
+    ui.right_click(ICON).unwrap();
+    ui.click("menu.assistant.menu.settings").unwrap();
+    ui.visible("doc.field.assistant.provider").unwrap();
+}
+
+/// A failure is marked until its error was on the screen, wherever the list of requests
+/// was scrolled to and whatever was asked since.
+#[gpui::test]
+fn the_icon_leads_to_a_failure_that_was_not_seen(cx: &mut TestAppContext) {
+    const ICON: &str = "status.assistant";
+    const FAILED: &str = "Failed: Answer to a comment, Claude (sonnet): Log in first";
+    const ERROR: &str = "Log in first";
+    let folder = tempfile::tempdir().unwrap();
+    let go = folder.path().join("go");
+    answer_with(
+        folder.path(),
+        &format!(
+            "read -r question\ncase \"$question\" in *Second*) sleep 60;; esac\n\
+             until [ -e {go:?} ]; do sleep 0.05; done\necho '{ERROR}' >&2\nexit 1\n"
+        ),
+    );
+    let mut driver = comments_window(cx, folder.path());
+    let mut ui = Ui::new(&mut driver);
+    ui.expect_text_contains("doc.source", "fn main()").unwrap();
+    ui.click("doc.source").unwrap();
+    for (row, line, question) in [(0, 4, "First?"), (1, 60, "Second?")] {
+        go_to_line(&mut ui, line);
+        ui.press("ctrl-alt-c").unwrap();
+        ui.type_text(question).unwrap();
+        ui.press("ctrl-shift-enter").unwrap();
+        ui.visible(&id(&format!("row.{row}.asked"))).unwrap();
+    }
+    // The user reads the beginning of the list when the first one fails.
+    ui.click(ICON).unwrap();
+    ui.expect_focused("view.assistant.requests.lines").unwrap();
+    ui.press("ctrl-home").unwrap();
+    ui.visible("view.assistant.requests.line.0").unwrap();
+    fs::write(&go, "").unwrap();
+    ui.visible(&id("row.0.asked.again")).unwrap();
+    ui.expect_tooltip(ICON, FAILED).unwrap();
+    ui.visible("view.assistant.requests.line.0").unwrap();
+
+    // It also stays while Output shows something else.
+    ui.click("view.output.action.output.source").unwrap();
+    ui.click("view.output.action.output.source.output.messages")
+        .unwrap();
+    ui.expect_tooltip(ICON, FAILED).unwrap();
+    ui.click(ICON).unwrap();
+    ui.expect_focused("view.assistant.requests.lines").unwrap();
+    ui.press("shift-end").unwrap();
+    ui.expect_text("view.assistant.requests.lines", ERROR)
+        .unwrap();
+    ui.expect_tooltip(ICON, "Answer to a comment: Claude (sonnet)\nClick")
+        .unwrap();
 }
 
 /// What the assistant says about changes becomes comments, which lead to the

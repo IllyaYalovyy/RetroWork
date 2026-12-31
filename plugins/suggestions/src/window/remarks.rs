@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_assistant::{Answer, Assistant, Heard, Listener, Topic};
+use retrowork_assistant::{Answer, Assistant, Heard, Listener, STOPPED, Topic};
 use retrowork_comments::{Comments, VIEW_COMMENTS};
 use retrowork_editor::open_source;
 use retrowork_platform::{
@@ -117,7 +117,7 @@ struct Asked {
     claim: Option<Remark>,
     since: Instant,
     /// Withdraws the question when it is dropped.
-    _listener: Listener,
+    listener: Listener,
 }
 
 /// A remark that the user has not settled yet.
@@ -167,6 +167,9 @@ pub(crate) enum Outcome {
     /// Why there was no answer about the function of this name, and when that
     /// was.
     Failed(String, String, Instant),
+    /// The user stopped the check of a critical remark on the function of this
+    /// name, and when that was. The remark is listed without it.
+    Unchecked(String, Instant),
 }
 
 /// What the pane tells about the remarks.
@@ -419,7 +422,14 @@ impl State {
     fn give_up(&mut self) {
         let is_late = |asked: &mut Asked| asked.since.elapsed() >= LIMIT;
         let late: Vec<_> = self.asked.extract_if(.., is_late).collect();
-        for Asked { reading, claim, .. } in late {
+        for asked in late {
+            let Asked {
+                reading,
+                claim,
+                listener,
+                ..
+            } = asked;
+            listener.give_up(LATE);
             match claim {
                 Some(claim) => self.add(0, &reading, unchecked(claim)),
                 None => self.fail(&reading, LATE.into()),
@@ -652,7 +662,7 @@ impl Remarks {
     /// Asks about the functions that the user has left, the first one first.
     fn ask_next(&self, shell: &Shell, state: &mut State) {
         let now = Instant::now();
-        if let Some(Outcome::Failed(_, _, when)) = &state.outcome {
+        if let Some(Outcome::Failed(_, _, when) | Outcome::Unchecked(_, when)) = &state.outcome {
             let left = PAUSE.saturating_sub(when.elapsed());
             if !left.is_zero() {
                 return self.alarm.set(left);
@@ -754,9 +764,12 @@ impl Remarks {
         let number = state.serial;
         let mut listener = self.assistant.listen(topic, &self.host)?;
         listener.ask(question, move |heard, cx| {
-            if let Heard::Answer(answer) = heard
-                && let Some(remarks) = cx.services.get::<Remarks>()
-            {
+            let Some(remarks) = cx.services.get::<Remarks>() else {
+                return;
+            };
+            if heard == Heard::Stopped {
+                remarks.stopped(number);
+            } else if let Some(answer) = heard.end() {
                 remarks.answered(number, answer, cx.shell);
             }
         })?;
@@ -766,9 +779,29 @@ impl Remarks {
             reading: reading.clone(),
             claim,
             since: Instant::now(),
-            _listener: listener,
+            listener,
         });
         Ok(())
+    }
+
+    /// Says that the user stopped a question. The function is not asked about again until
+    /// it changes or the user wants that.
+    fn stopped(&self, number: u64) {
+        let mut state = self.state.borrow_mut();
+        let asked = state.asked.extract_if(.., |asked| asked.number == number);
+        for Asked { reading, claim, .. } in asked.collect::<Vec<_>>() {
+            let now = Instant::now();
+            let is_check = claim.is_some();
+            if let Some(claim) = claim {
+                state.add(0, &reading, unchecked(claim));
+            }
+            let name = reading.subject.name;
+            state.outcome = Some(if is_check {
+                Outcome::Unchecked(name, now)
+            } else {
+                Outcome::Failed(name, STOPPED.into(), now)
+            });
+        }
     }
 
     /// Takes the answer to a question, unless the question was withdrawn.

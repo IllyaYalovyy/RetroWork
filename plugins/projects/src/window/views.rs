@@ -445,6 +445,7 @@ impl TreeView {
             | ViewEvent::FieldChanged(..)
             | ViewEvent::OpenLink(_)
             | ViewEvent::OpenPlace(..)
+            | ViewEvent::LineSeen(_)
             | ViewEvent::TreeCheck(_) => Ok(()),
         }
     }

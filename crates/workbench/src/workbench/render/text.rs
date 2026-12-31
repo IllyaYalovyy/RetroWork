@@ -6,7 +6,10 @@
 //! the ones on the screen.
 
 use super::*;
-use crate::workbench::find::{SearchBar, Searched};
+use crate::workbench::{
+    find::{SearchBar, Searched},
+    sources::scroll_to_caret,
+};
 use gpui::{
     AvailableSpace, CursorStyle, HighlightStyle, Hsla, UnderlineStyle,
     component::{
@@ -18,7 +21,7 @@ use gpui::{
     point,
 };
 use retrowork_platform::{
-    MenuContext, TextLine, TextPoint,
+    MenuContext, TextLine, TextPoint, UnseenLine,
     places::{NamedFiles, addresses_in, name_and_place, places_in},
 };
 use std::{
@@ -64,6 +67,9 @@ pub(in crate::workbench) struct ShownText {
     places: Rc<[Place]>,
     /// Where the files are that the text names.
     folder: Option<PathBuf>,
+    soft_wrap: bool,
+    /// The last request to go to a line that was followed.
+    revealed: Option<u64>,
     files: Rc<RefCell<NamedFiles>>,
 }
 
@@ -137,6 +143,8 @@ impl ShownText {
             colored: None,
             places: Rc::from([]),
             folder: None,
+            soft_wrap: false,
+            revealed: None,
             files: Rc::default(),
         }
     }
@@ -159,6 +167,12 @@ impl ShownText {
 
     /// Brings the text and its colours up to date with `model`.
     fn sync(&mut self, model: &TextModel, window: &mut Window, cx: &mut App) {
+        if self.soft_wrap != model.soft_wrap {
+            self.soft_wrap = model.soft_wrap;
+            self.input.update(cx, |input, cx| {
+                input.set_soft_wrap(model.soft_wrap, window, cx);
+            });
+        }
         let log = &model.lines;
         let lines = log.dropped()..log.dropped() + log.len();
         let is_same = self.log == Some(log.id())
@@ -183,7 +197,25 @@ impl ShownText {
             self.files.borrow_mut().look_in(folder);
         }
         self.color(model, rows, !is_same, cx);
+        self.reveal(model, window, cx);
         self.selection = self.input.read(cx).selected_range();
+    }
+
+    /// Goes to the line that `model` asks for, once for each request.
+    fn reveal(&mut self, model: &TextModel, window: &mut Window, cx: &mut App) {
+        let Some(reveal) = model.reveal.filter(|it| self.revealed != Some(it.serial)) else {
+            return;
+        };
+        self.input.update(cx, |state, cx| {
+            if state.line_height().is_none() {
+                // How many rows the lines above it take is known after the first layout.
+                return window.request_animation_frame();
+            }
+            self.revealed = Some(reveal.serial);
+            let start = state.text().line_start_offset(reveal.point.line - 1);
+            state.set_selected_range(start..start, cx);
+            scroll_to_caret(state, 0, cx);
+        });
     }
 
     /// How the text of `model` comes out of the one shown, or `None` when it
@@ -200,6 +232,14 @@ impl ShownText {
             });
         }
         let gone = log.dropped() - self.lines.start;
+        if self.lines.is_empty() && gone == 0 {
+            // All the lines so far could still change.
+            return Some(Growth {
+                gone,
+                from: 0,
+                added: joined(log.iter().chain(&model.unfinished)),
+            });
+        }
         let kept = self
             .lines
             .len()
@@ -473,7 +513,7 @@ impl Workbench {
         let bar = text.bar.view(searched.clone(), state, cx);
         let selected: String = state.selected_text().chars().take(MAX_VALUE).collect();
         let focused = state.focus_handle(cx).is_focused(window);
-        let over = self.over_lines(prefix, &text, cx);
+        let over = self.over_lines(prefix, &text, &model.unseen, cx);
         self.texts.insert(prefix.to_owned(), text);
 
         let bar = bar.map(|bar| Self::render_bar(&self.frame, prefix, bar, window, cx));
@@ -536,17 +576,20 @@ impl Workbench {
     }
 
     /// What lies over the lines of `text`: a button on each place, and what
-    /// automation sees of the lines.
+    /// automation sees of the lines. Tells the view which of the lines `unseen`
+    /// are on the screen.
     fn over_lines(
         &self,
         prefix: &str,
         text: &ShownText,
+        unseen: &[UnseenLine],
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colored = (text.colored.as_ref()).map_or(0..0, |colored| colored.rows.clone());
         let (input, places) = (text.input.clone(), Rc::clone(&text.places));
         let (frame, workbench) = (Rc::clone(&self.frame), cx.weak_entity());
         let prefix = prefix.to_owned();
+        let (view, unseen) = (text.target.clone(), unseen.to_vec());
         // The editor publishes its geometry in prepaint, before this sibling.
         canvas(
             move |_, window, cx| {
@@ -564,6 +607,14 @@ impl Workbench {
                             .record(&frame, bounds, viewport);
                     }
                 }
+                let is_seen = |line: &UnseenLine| {
+                    state.row_bounds(line.row).is_some_and(|bounds| {
+                        // Of a line that goes on in further rows, the first one is enough.
+                        let end = bounds.top() + px(ROW_HEIGHT);
+                        viewport.top() <= bounds.top() && end <= viewport.bottom()
+                    })
+                };
+                let seen: Vec<_> = unseen.into_iter().filter(is_seen).collect();
                 let caret = state.cursor();
                 if let Some(bounds) = state.range_to_bounds(&(caret..caret)) {
                     Probe::new(format!("{prefix}.caret"), Role::Text, "Caret")
@@ -592,6 +643,15 @@ impl Workbench {
                             });
                         });
                     buttons.push((bounds, button.into_any_element()));
+                }
+                if !seen.is_empty() {
+                    window.defer(cx, move |window, cx| {
+                        let _ = workbench.update(cx, |this, cx| {
+                            for UnseenLine { id, .. } in seen {
+                                this.view_event(&view, ViewEvent::LineSeen(id), window, cx);
+                            }
+                        });
+                    });
                 }
                 for (bounds, button) in &mut buttons {
                     let space = bounds.size.map(AvailableSpace::Definite);

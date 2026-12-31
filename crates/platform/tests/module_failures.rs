@@ -406,6 +406,10 @@ fn a_panic_counts_for_the_module_that_wrote_the_code() {
                     "The module Contributor (contributor) failed: a fault"
                 );
                 let caller = caller.borrow_mut().take().unwrap();
+                // A callback has the services of its own module.
+                assert!(cx.services.get::<Cell<u8>>().is_none());
+                let own = caller.call_with(cx, |cx| cx.services.get::<Cell<u8>>().is_some());
+                assert_eq!(own, Ok(true));
                 caller
                     .call(|| panic!("a callback"))
                     .map_err(CommandError::from)
@@ -421,7 +425,7 @@ fn a_panic_counts_for_the_module_that_wrote_the_code() {
         fn activate(&self, cx: &mut ActivationContext<'_>) -> Result<(), ActivationError> {
             self.0.register(cx, "call", || panic!("a fault"))?;
             self.1.replace(Some(Caller::now()));
-            Ok(())
+            cx.provide(Rc::new(Cell::new(0_u8)))
         }
     }
     let calls = Rc::new(Calls::new(retrowork_platform::ModuleId::literal("owner")));

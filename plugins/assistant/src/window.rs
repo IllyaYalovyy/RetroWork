@@ -1,6 +1,7 @@
 //! What only a window needs.
 
 mod listener;
+mod records;
 
 use std::{path::Path, rc::Rc};
 
@@ -17,7 +18,10 @@ use retrowork_platform::{
 };
 use serde::{Deserialize, Serialize};
 
+use records::{Records, Request};
+
 pub use listener::Listener;
+pub use records::{COMMAND_SHOW_REQUESTS, COMMAND_SHOW_SETTINGS, COMMAND_STOP, VIEW_REQUESTS};
 
 /// Module id.
 pub const MODULE_ID: &str = "retrowork.assistant";
@@ -80,6 +84,7 @@ pub struct Assistant {
     /// The hidden files that a model may see.
     opened: Setting<Vec<String>>,
     settings: Rc<Settings>,
+    records: Rc<Records>,
 }
 
 impl Assistant {
@@ -195,7 +200,15 @@ impl Assistant {
                 model: name,
             }),
         };
-        Ok(Listener::new(model, topic, self.opened.get(), project))
+        let by = self.signature(topic.model).unwrap_or_default();
+        let request = Request::new(&self.records, topic, by);
+        Ok(Listener::new(
+            model,
+            topic,
+            self.opened.get(),
+            project,
+            request,
+        ))
     }
 }
 
@@ -287,7 +300,7 @@ impl Module for AssistantModule {
             .check(|paths: &Vec<String>| paths.iter().try_for_each(|path| hidden::check(path)))
             .user_only(),
         )?;
-        cx.provide(Rc::new(Assistant {
+        let assistant = Rc::new(Assistant {
             provider,
             quick,
             capable,
@@ -297,6 +310,9 @@ impl Module for AssistantModule {
             key,
             opened,
             settings: cx.require_service()?,
-        }))
+            records: Rc::default(),
+        });
+        records::contribute(cx, &assistant)?;
+        cx.provide(assistant)
     }
 }

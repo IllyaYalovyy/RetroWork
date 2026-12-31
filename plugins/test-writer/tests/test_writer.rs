@@ -305,6 +305,18 @@ impl Fixture {
     }
 }
 
+/// What the assistant was asked for, as its source in Output tells.
+fn purposes(fixture: &Fixture) -> Vec<String> {
+    let view = ViewId::literal(retrowork_assistant::VIEW_REQUESTS);
+    let Some(ViewContent::Text(model)) = fixture.platform.view_content(&view) else {
+        panic!("the requests are lines of text");
+    };
+    (model.lines.iter().chain(&model.unfinished))
+        .filter(|line| line.text.contains(" · Claude ("))
+        .filter_map(|line| line.text.split(" · ").nth(1).map(str::to_owned))
+        .collect()
+}
+
 #[test]
 fn tests_run_before_the_user_sees_them_and_get_into_the_file_on_request() {
     let mut fixture = Fixture::new("claude");
@@ -478,6 +490,14 @@ fn the_user_chooses_who_writes_and_can_stop() {
     fixture.follow("Use Claude");
     fixture.expect("Claude (sonnet) reads the code…");
     fixture.follow("Stop");
+    fixture.expect("You stopped this");
+    assert_eq!(purposes(&fixture), ["Tests for a function"]);
+
+    // The icon in the status bar does the same.
+    fixture.follow("Try again");
+    fixture.expect("Claude (sonnet) reads the code…");
+    let stop = CommandId::literal(retrowork_assistant::COMMAND_STOP);
+    fixture.platform.execute(&stop, None).unwrap();
     fixture.expect("You stopped this");
 }
 

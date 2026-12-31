@@ -63,9 +63,13 @@ pub(crate) const MODEL: Model = Model::Quick;
 /// What a model is asked to do: to propose fields for the definition of a
 /// struct, or else values for them.
 pub(crate) fn topic(kind: &Kind) -> Topic {
-    let (instructions, asked): (_, &[&str]) = match kind {
-        Kind::Definition { .. } => (FIELDS, &["name", "type", "doc", "value"]),
-        _ => (VALUES, &["name", "value"]),
+    let (purpose, instructions, asked): (_, _, &[&str]) = match kind {
+        Kind::Definition { .. } => (
+            "Fields for a struct",
+            FIELDS,
+            &["name", "type", "doc", "value"],
+        ),
+        _ => ("Values for a struct", VALUES, &["name", "value"]),
     };
     let text = |name: &&str| ((*name).to_owned(), json!({ "type": "string" }));
     let field = json!({
@@ -75,6 +79,7 @@ pub(crate) fn topic(kind: &Kind) -> Topic {
         "properties": asked.iter().map(text).collect::<serde_json::Map<_, _>>(),
     });
     Topic {
+        purpose: purpose.into(),
         model: MODEL,
         instructions: instructions.into(),
         schema: json!({

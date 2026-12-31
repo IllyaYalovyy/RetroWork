@@ -202,14 +202,24 @@ impl Caller {
         }
     }
 
-    /// Does the same with `cx`. What the code asked the shell for before a panic is not
-    /// done.
+    /// Does the same with `cx`, in which the code finds the services that its own module
+    /// may use. What it asked the shell for before a panic is not done.
     pub fn call_with<T>(
         &self,
         cx: &mut CommandContext<'_>,
         call: impl FnOnce(&mut CommandContext<'_>) -> T,
     ) -> Result<T, ModuleFailure> {
-        cx.keep_requests(|cx| self.call(|| call(cx)))
+        let Some(module) = &self.0 else {
+            return Ok(call(cx));
+        };
+        cx.keep_requests(|cx| {
+            let mut own = CommandContext {
+                services: cx.services.of(&module.owner),
+                shell: cx.shell,
+                args: cx.args,
+            };
+            module.ask(|| call(&mut own))
+        })
     }
 }
 

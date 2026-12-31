@@ -403,7 +403,8 @@ read-only text, the keyboard goes to the pane that is shown. If another view tel
 more about the failure, call it for that view too, after the source. Give the id to
 `Shell::set_failure` too, so that a click on the message shows the source. The lines
 are a `TextModel`: selection, search, colours and links to files work without more
-code.
+code. `reveal` takes the user to a line. For each line in `unseen`, the view gets
+`ViewEvent::LineSeen` once that line is on the screen.
 
 ## Native view adapters
 
@@ -537,7 +538,7 @@ module that wrote the code:
   `call` or `call_with`, and go on without it if that is an error. `into_data` is for values
   without code.
 - **Replies.** Keep `Caller::now()` with a callback that another module passes to you, and
-  call it through that.
+  call it through that. With `call_with` the callback finds the services of its own module.
 
 Three more things to know:
 

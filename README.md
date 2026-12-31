@@ -177,7 +177,7 @@ breakpoints. A right-click shows everything else.
 
 Rename (`F2`) on a Rust module, or on its file or folder, also changes the `mod`
 line and the paths that lead through the module, and takes the folder of its child
-modules along. *Assistance* shows these changes before they are made, and Code >
+modules along. *Refactoring* shows these changes before they are made, and Code >
 Undo Language Edit takes all of them back. This needs an open source file of the
 same project. Without one, the question for the name says that the code stays as it
 is. Moving a module into another folder does not change the code either.
@@ -571,6 +571,22 @@ hidden-files = [".cargo/config.toml", ".github"]
 
 A folder stands for the files in it, but not for hidden ones in there.
 
+### See what the assistant does
+
+Once you have chosen an assistant, the status bar has an icon for it. The icon turns
+while a model works for you, whether on a comment, a review, a suggestion or a test,
+and its tooltip says what for and who answers. After a failure it has a red mark until
+the error was on your screen. A click on the marked icon goes to it.
+
+A click opens *Assistant* in the Output pane. It lists the last 200 requests, each with
+its time, what it was for, the model, how long it took and what it is worth if the model
+tells that. Below that are the instructions and the question as they were sent, and the
+answer or the error. Of each text the first 256 KB are kept. The list is only in memory
+and is gone when you close RetroWork.
+
+A right-click on the icon offers **Stop**, which ends all that models do for you now, and
+**Assistant Settings…**. The command palette has the same.
+
 ## Switch branches and sync with remotes
 
 Open the Git menu or click the branch indicator for the active project.
@@ -930,8 +946,9 @@ tells them apart: the project, such as `lib.rs  astro`, when they are of differe
 projects or libraries, else the folders, such as `alpha/src`.
 
 The *Output* pane shows what tools print, one source at a time: *Messages* of
-RetroWork itself, *Build*, *Git* and *Language Server*. Choose the source with
-the button above the text, in View > Output Source or in the command palette.
+RetroWork itself, *Build*, *Git*, *Language Server* and
+*Assistant*, which has [what it was asked](#see-what-the-assistant-does). Choose the
+source with the button above the text, in View > Output Source or in the command palette.
 The choice stays over a restart. When a build or a Git command that you started
 fails, its source is chosen and comes to the front, or Problems or Test Results
 in front of it where these tell more. What you type never goes on in another
@@ -1646,7 +1663,7 @@ not run either if the project is built into a folder outside of itself.
 Change code of one form in all places without AI. Change one place by hand, leave
 the caret there and choose **Repeat Change Elsewhere…** in the context menu, in an
 editor or in a review. RetroWork makes a rule from your change, for example
-`open($path, true) ==>> open_new($path)`, and shows it in *Assistance*, where you
+`open($path, true) ==>> open_new($path)`, and shows it in *Refactoring*, where you
 can correct it. `Enter` finds the other places by their meaning: `$path` is any
 code, and only calls of this very function are found, so keep the old function
 until then. A method is found by its name, whatever type has it. You see all
@@ -1656,7 +1673,7 @@ type.
 Rename Symbol (`F2`) asks for the new name. If nothing can be renamed at the caret,
 the dialog says so before you type a name, and a name that is refused comes back
 with the reason. Edits to several files or any closed
-file show a line-by-line preview in *Assistance*, which has the keyboard then.
+file show a line-by-line preview in *Refactoring*, which has the keyboard then.
 **Apply** or `Enter` makes the changes, **Cancel** or `Escape` discards them, and
 the arrow keys and `Page Down` scroll. Open files change in their editors and
 still need saving. Closed files change on disk. Actions can create, move and
@@ -1676,7 +1693,7 @@ language server the exact text of affected closed files and asks again before
 showing the preview. If the retry names another existing closed file, RetroWork
 refuses the whole edit and names that file. A code action must have a unique
 title and kind in both responses to be retried. Apply and Undo check the affected buffers
-and files while disk work runs in the background. Assistance cannot start
+and files while disk work runs in the background. Refactoring cannot start
 another language edit until that operation finishes. If an affected buffer
 changes during the operation, RetroWork restores its disk writes and
 keeps the newer text. If an outside writer changes a file just published by the

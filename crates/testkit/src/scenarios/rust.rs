@@ -214,10 +214,10 @@ fn expect_preview_files(ui: &mut Ui<'_>, paths: &[&str]) -> Outcome {
     .map(drop)
 }
 
-/// Element id of the Assistance tab in the bottom dock.
+/// Element id of the Refactoring tab in the bottom dock.
 pub const ASSISTANCE_TAB: &str = "dock.bottom.tab.language-server.assist";
 
-/// Prefix of the lines of the Assistance view.
+/// Prefix of the lines of the Refactoring view.
 const ASSISTANCE_LINE: &str = "view.language-server.assist.node.";
 
 /// Places the caret on the workspace function whose documentation is requested.
@@ -253,7 +253,7 @@ impl Control {
     }
 }
 
-/// The lines of the Assistance view, the heading first.
+/// The lines of the Refactoring view, the heading first.
 fn assistance(snapshot: &UiSnapshot) -> Vec<&str> {
     (snapshot.with_prefix(ASSISTANCE_LINE).into_iter())
         .map(|line| line.label.as_str())
@@ -295,7 +295,7 @@ pub(super) fn place_cursor(ui: &mut Ui<'_>, line: usize, column: usize) -> Outco
 
 /// Runs the command of `control` with its shortcut or its menu item, and then
 /// `then`, such as typing the name a rename asks for, until `answered` holds
-/// for what the Assistance view shows. While rust-analyzer loads the
+/// for what the Refactoring view shows. While rust-analyzer loads the
 /// workspace its answers fall short, so the command is run again until
 /// rust-analyzer has had its full patience.
 fn assist_until_then(
@@ -338,7 +338,7 @@ fn assist_until_then(
         }
         if std::time::Instant::now() >= deadline {
             return Err(format!(
-                "rust-analyzer did not give the expected answer: {:?}, Assistance {:?}, completion {:?}",
+                "rust-analyzer did not give the expected answer: {:?}, Refactoring {:?}, completion {:?}",
                 snapshot.text("status.message"),
                 assistance(&snapshot),
                 snapshot

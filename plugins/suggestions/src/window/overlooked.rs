@@ -59,9 +59,10 @@ pub(crate) struct Remark {
     pub(crate) critical: bool,
 }
 
-fn topic(instructions: String, properties: Value, folder: Option<PathBuf>) -> Topic {
+fn topic(purpose: &str, instructions: String, properties: Value, folder: Option<PathBuf>) -> Topic {
     let names = properties.as_object().map(|properties| properties.keys());
     Topic {
+        purpose: purpose.into(),
         model: MODEL,
         instructions,
         schema: json!({
@@ -87,7 +88,8 @@ pub(crate) fn overlooked() -> Topic {
         },
     });
     let remarks = json!({ "remarks": { "type": "array", "items": remark } });
-    topic(format!("{OVERLOOKED} {CRITICAL}"), remarks, None)
+    let instructions = format!("{OVERLOOKED} {CRITICAL}");
+    topic("Check of a function", instructions, remarks, None)
 }
 
 /// Asks about the function `name` in this `code`. The remarks in `known` are
@@ -118,7 +120,7 @@ pub(crate) fn check(folder: PathBuf) -> Topic {
         "holds": { "type": "boolean" },
         "remark": { "type": "string" },
     });
-    topic(CHECK.into(), properties, Some(folder))
+    topic("Check of a remark", CHECK.into(), properties, Some(folder))
 }
 
 /// The function that a claim is about.

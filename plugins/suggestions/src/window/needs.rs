@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use retrowork_assistant::{Answer, Assistant, Heard, Listener};
+use retrowork_assistant::{Answer, Assistant, Listener};
 use retrowork_language_server::{LanguageServers, RequestError, RequestHandle};
 use retrowork_platform::{
     Alarm, CommandContext, DocumentId, DocumentObserver, Shell, document_session::DocumentSession,
@@ -87,7 +87,7 @@ struct Asked {
     number: usize,
     since: Instant,
     /// Withdraws the question when it is dropped.
-    _listener: Listener,
+    listener: Listener,
 }
 
 #[derive(Default)]
@@ -549,7 +549,8 @@ impl Needs {
             if !left.is_zero() {
                 return self.alarm.set(left);
             }
-            if let Some(Asked { key, .. }) = state.asked.take() {
+            if let Some(Asked { key, listener, .. }) = state.asked.take() {
+                listener.give_up(LATE);
                 state.remember(key, Err(LATE.into()));
             }
             return;
@@ -582,7 +583,7 @@ impl Needs {
         let lines = lines_around(&session.text().to_string(), code.range.clone());
         let question = fields::question(code, &lines, used, &facts.missing);
         let asked = listener.ask(&question, move |heard, cx| {
-            if let Heard::Answer(answer) = heard
+            if let Some(answer) = heard.end()
                 && let Some(needs) = cx.services.get::<Needs>()
             {
                 needs.answered(number, answer);
@@ -597,7 +598,7 @@ impl Needs {
             kind,
             number,
             since: Instant::now(),
-            _listener: listener,
+            listener,
         });
         self.alarm.set(LIMIT);
     }

@@ -3999,7 +3999,7 @@ fn a_definition_reached_through_a_link_opens_the_linked_file_at_its_place() {
     assert_eq!(revealed(&platform, target), Some(place));
 }
 
-/// The lines of the Assistance view, indented by depth.
+/// The lines of the Refactoring view, indented by depth.
 fn assistance(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(VIEW_ASSIST)) {
         Some(ViewContent::Tree(tree)) => (tree.visible().into_iter())

@@ -260,7 +260,7 @@ that indexing was active at dispatch. It may finish before the result frame.
 The new process resets analyzer caches and uses the host's existing disk caches.
 
 After indexing, the runner restores the probe by undoing typing or hiding
-Assistance and refocusing the original prefix. One warm-up action on that
+Refactoring and refocusing the original prefix. One warm-up action on that
 same server is discarded before the warm measurement. Each warm dispatch
 requires 250 ms of reported readiness without a work-done transition and
 the result frame must still report readiness. A missing phase, key event,
@@ -271,7 +271,7 @@ screenshot taken after the endpoint in `target/perf/rust-editor`.
 The four Rust limits are acceptance ceilings chosen before the exclusive-host
 run. Typing uses the existing keyboard response envelope with a larger
 outlier allowance during indexing. Completion adds time for cross-crate
-analysis and rendering the Assistance view, with extra headroom during
+analysis and rendering the Refactoring view, with extra headroom during
 indexing. Compare the indexing and warm distributions in
 `target/perf/report.json` and inspect the recorded phases and rendering
 conditions when explaining a slow sample. The numbers include observation

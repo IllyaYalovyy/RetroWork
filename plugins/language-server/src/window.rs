@@ -494,7 +494,7 @@ fn activate_navigation(
 }
 
 /// Contributes the Code menu, its commands and shortcuts, the same commands
-/// in the editor's context menu, and the Assistance view. Nothing here runs
+/// in the editor's context menu, and the Refactoring view. Nothing here runs
 /// unless the user starts it.
 fn activate_assist(
     cx: &mut ActivationContext<'_>,
@@ -502,7 +502,7 @@ fn activate_assist(
 ) -> Result<(), ActivationError> {
     cx.view(
         ViewId::literal(VIEW_ASSIST),
-        "Assistance",
+        "Refactoring",
         ViewLocation::Bottom,
         46,
         Rc::new(AssistView(Rc::clone(&assist))),

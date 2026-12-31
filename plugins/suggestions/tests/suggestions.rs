@@ -354,6 +354,18 @@ impl Fixture {
     }
 }
 
+/// What the assistant was asked for, as its source in Output tells.
+fn purposes(fixture: &Fixture) -> Vec<String> {
+    let view = ViewId::literal(retrowork_assistant::VIEW_REQUESTS);
+    let Some(ViewContent::Text(model)) = fixture.platform.view_content(&view) else {
+        panic!("the requests are lines of text");
+    };
+    (model.lines.iter().chain(&model.unfinished))
+        .filter(|line| line.text.contains(" · Claude ("))
+        .filter_map(|line| line.text.split(" · ").nth(1).map(str::to_owned))
+        .collect()
+}
+
 #[test]
 fn fields_are_proposed_on_a_pause_and_inserted_with_a_key() {
     let mut fixture = Fixture::new("claude", TEXT);
@@ -401,6 +413,7 @@ fn fields_are_proposed_on_a_pause_and_inserted_with_a_key() {
     assert!(fixture.execute(COMMAND_INSERT).is_err());
     // The same struct is no new question, unless the user asks again.
     assert_eq!(fixture.lines("started"), 1);
+    assert_eq!(purposes(&fixture), ["Fields for a struct"]);
     fixture.answer(&[("state", "State")]);
     fixture.follow("Propose others");
     fixture.settle("another answer", |fixture| fixture.names() == ["state"]);
@@ -840,6 +853,10 @@ fn a_model_tells_which_function_does_the_same() {
     fixture.settle("the model answers", |fixture| {
         fixture.pane().2.contains("has this already")
     });
+    assert_eq!(
+        purposes(&fixture),
+        ["Search for a function that does the same"]
+    );
     let questions = fixture.questions();
     let [question] = &questions[..] else {
         panic!("{questions:?}");
@@ -1009,6 +1026,8 @@ fn a_critical_remark_is_checked_before_it_becomes_a_comment() {
     assert!(
         questions[1].contains("on disk it is older") && questions[1].contains("It loses money.")
     );
+    let both = ["Check of a function", "Check of a remark"];
+    assert_eq!(purposes(&fixture), both);
 
     // A claim that does not hold is not told.
     fixture.say("checked", check(false, ""));
@@ -1068,6 +1087,39 @@ fn after_a_failure_nothing_is_asked_until_the_user_goes_on() {
         fixture.pane().2.matches("It is wrong.").count() == 2
     });
     assert_eq!(fixture.questions().len(), 3);
+
+    // What the user stops is not asked again by itself.
+    let slow = fs::read_to_string(fixture.path("claude")).unwrap() + "sleep 60\n";
+    write_script(&fixture.path("claude"), &slow);
+    fs::write(fixture.path("remarks"), "").unwrap();
+    fixture.retype("let mut sum = 1;", "let mut sum = 2;");
+    fixture.go("let known");
+    fixture.settle("the question", |fixture| fixture.questions().len() == 4);
+    fixture.execute(retrowork_assistant::COMMAND_STOP).unwrap();
+    let (_, _, text) = fixture.pane();
+    assert!(text.contains("You stopped this"), "{text}");
+    fixture.follow("Go on");
+    fixture.wait(LEFT);
+}
+
+#[test]
+fn a_stopped_check_of_a_critical_remark_is_told() {
+    let mut fixture = Fixture::new("claude", FUNCTIONS);
+    fixture.remark(&[("sum += price;", "It loses money.", true)]);
+    // The question about the remark gets no answer.
+    let slow = fs::read_to_string(fixture.path("claude")).unwrap();
+    let slow = slow.replace("cat checked", "sleep 60");
+    write_script(&fixture.path("claude"), &slow);
+    fixture.execute(COMMAND_SHOW).unwrap();
+    fixture.go("let mut sum");
+    fixture.execute(COMMAND_CHECK).unwrap();
+    fixture.settle("the check", |fixture| fixture.questions().len() == 2);
+    fixture.execute(retrowork_assistant::COMMAND_STOP).unwrap();
+    let (_, _, text) = fixture.pane();
+    let told = "Claude (sonnet) did not finish checking a remark on `total` that it called \
+                critical, so that remark may be wrong.\n\nYou stopped this\n";
+    assert!(text.starts_with(told), "{text}");
+    assert!(text.contains("It loses money."), "{text}");
 }
 
 #[test]

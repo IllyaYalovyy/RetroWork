@@ -1306,7 +1306,7 @@ fn wait_for_workspace_refresh(platform: &mut Platform, mark: u64) {
     });
 }
 
-/// The lines of the Assistance view, indented by depth.
+/// The lines of the Refactoring view, indented by depth.
 fn assistance(platform: &Platform) -> Vec<String> {
     match platform.view_content(&ViewId::literal(VIEW_ASSIST)) {
         Some(ViewContent::Tree(tree)) => (tree.visible().into_iter())

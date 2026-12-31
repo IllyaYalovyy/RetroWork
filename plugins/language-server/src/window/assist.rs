@@ -1,7 +1,7 @@
 //! Language assistance on request: completion, rename, replacing and code
 //! actions.
 //!
-//! Assistance actions run from commands on the active document. The import
+//! These actions run from commands on the active document. The import
 //! probe only determines whether the Organize Imports command can be offered.
 //! Changes to the text still require a user command.
 //! Edits to multiple files or closed files require confirmation. Undo Language
@@ -246,7 +246,7 @@ struct Renaming {
     nothing: Option<String>,
 }
 
-/// What the Assistance view shows.
+/// What the Refactoring view shows.
 #[derive(Default)]
 struct Shown {
     /// One line describing what is listed; empty before the first request.

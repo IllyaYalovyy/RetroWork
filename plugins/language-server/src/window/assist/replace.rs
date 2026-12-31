@@ -93,7 +93,7 @@ impl Assist {
         let view = ViewId::literal(VIEW_ASSIST);
         shell.show_view(view.clone());
         shell.request_focus(FocusTarget::ViewInput(view));
-        shell.set_status("Replace Structurally: enter the rule in the Assistance view");
+        shell.set_status("Replace Structurally: enter the rule in the Refactoring view");
     }
 
     /// Asks the server for all code that `rule` replaces. The rule stays in its

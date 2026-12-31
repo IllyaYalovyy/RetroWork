@@ -23,9 +23,9 @@ use crate::{
     text_log::{TextLine, TextLog},
 };
 
-/// A request to move a source document's cursor to `point`. `serial` grows
-/// with every request, so asking for the same place twice moves the cursor
-/// back there.
+/// A request to move the cursor of a source document or of lines of text to
+/// `point`. `serial` grows with every request, so asking for the same place
+/// twice moves the cursor back there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Reveal {
     /// The place to move the cursor to.
@@ -582,6 +582,16 @@ pub struct TableModel {
     pub summary: String,
 }
 
+/// A line of a [`TextModel`] that its provider wants to be told of once the user
+/// had it on the screen, with [`ViewEvent::LineSeen`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnseenLine {
+    /// Tells the line from others, also after it moved.
+    pub id: u64,
+    /// Which line it is, counted from zero.
+    pub row: usize,
+}
+
 /// Content of a read-only text view, such as the Output. The view follows new
 /// lines while the end of the text is in sight.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -600,6 +610,12 @@ pub struct TextModel {
     /// [`ViewEvent::OpenPlace`]. Without a folder, places are ordinary text.
     /// Addresses of web pages always lead to the browser.
     pub folder: Option<PathBuf>,
+    /// Whether a line that is too long goes on in the next row, as is right for prose.
+    pub soft_wrap: bool,
+    /// Where the caret was last asked to go. The view scrolls there.
+    pub reveal: Option<Reveal>,
+    /// The lines that the provider waits for the user to see.
+    pub unseen: Vec<UnseenLine>,
 }
 
 /// Initial text, optional editing session and navigation for a source document.
@@ -938,6 +954,8 @@ pub enum ViewEvent {
     OpenLink(String),
     /// The user chose a place in a file that the lines of text name.
     OpenPlace(PathBuf, TextPoint),
+    /// The [`UnseenLine`] with this id is on the screen.
+    LineSeen(u64),
     /// A table row was selected.
     RowSelect(usize),
     /// A table row was opened (double click or Enter).

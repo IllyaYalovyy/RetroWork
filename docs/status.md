@@ -164,6 +164,9 @@ to closed files, but the marks of such a file are right when it is opened.
   apart from those that the user lists in the settings. OpenAI's own interface is
   no such server for questions on a project: its current models use no tools there.
   See [The assistant](architecture.md#the-assistant).
+- An icon in the status bar tells whether a model works, for what, and whether it
+  failed. A click shows the last 200 requests in Output with question, answer, duration
+  and price, and its menu stops what runs. They are not kept over a restart.
 - The assistant can answer in a comment, and comment on the changes in a review or
   on code that the user chooses: lines, a file, a module, a folder or the whole
   project. It reads the project for that and changes nothing. What a review of code
@@ -428,10 +431,10 @@ to closed files, but the marks of such a file are right when it is opened.
   not fit scrolls sideways with the mouse wheel, and a selected tab is
   scrolled into view.
 - The bottom dock starts with Output, Problems and Test Results. Output shows one
-  source at a time, Messages, Build, Git or Language Server, and keeps the choice over
+  source at a time, Messages, Build, Git, Language Server or Assistant, and keeps the choice over
   a restart. Modules can add sources.
   Other views get a tab when something shows them: Search, References with the
-  uses of a name, Assistance with an answer of the language server.
+  uses of a name, Refactoring with an answer of the language server.
   A tab closes with its ×
   or a middle click, Window > Panel and the ⋯ button after the tabs list every
   view, and the arrow at the end hides the dock. The last tab does not close;
@@ -1460,7 +1463,7 @@ in a selection.
 
 ### Explicit language assistance
 
-The Language Servers module gained a Code menu, an Assistance view and the
+The Language Servers module gained a Code menu, a Refactoring view and the
 commands Complete, Rename Symbol, Code Actions and Undo Language Edit. Each
 sends one request for the active document's cursor when its command runs. The
 editor's own completion, hover and code-action providers are not used, so no
@@ -1477,7 +1480,7 @@ screen. They stand in its own list and never in the source.
 
 Rename and code actions can change open and closed workspace files. An edit
 that touches several paths or any closed path opens a unified diff in
-Assistance with Apply and Cancel. It shows paths, inserted and removed
+Refactoring with Apply and Cancel. It shows paths, inserted and removed
 lines, and file creation, movement and deletion. A single open-buffer
 change still applies immediately and has one local editor undo step.
 Code > Undo Language Edit reverses the last applied transaction, including
@@ -1493,7 +1496,7 @@ temporary documents close when the retry finishes or is withdrawn.
 Code action retries require a unique title and kind in both server responses.
 
 Apply and Undo reserve disk paths and run disk reads, staging, writes, and
-rollback on a worker. Assistance blocks new edits while that worker holds
+rollback on a worker. Refactoring blocks new edits while that worker holds
 the transaction. Open sessions are checked again before committing any
 buffer changes. A stale buffer or disk target prevents the whole transaction.
 The error names the failed path and any restoration the filesystem prevented.

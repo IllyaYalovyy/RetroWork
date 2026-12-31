@@ -12,7 +12,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use retrowork_assistant::{Answer, Assistant, Heard, Listener};
+use retrowork_assistant::{Answer, Assistant, Heard, Listener, STOPPED};
 use retrowork_editor::{go_to_source_file, open_source, reveal_source};
 use retrowork_host::{
     RawPath,
@@ -184,6 +184,7 @@ impl Question {
     fn hear(&mut self, heard: Heard, root: &Path) -> Option<Result<Answer, String>> {
         let step = match heard {
             Heard::Answer(answer) => return Some(answer),
+            Heard::Stopped => return Some(Err(STOPPED.into())),
             Heard::Reads(file) => {
                 let file = Path::new(&file);
                 let file = file.strip_prefix(root).unwrap_or(file);
@@ -1067,7 +1068,9 @@ impl Comments {
             return;
         };
         state.revision += 1;
-        if let Some(answer) = question.hear(heard, root) {
+        if heard == Heard::Stopped {
+            state.questions.remove(id);
+        } else if let Some(answer) = question.hear(heard, root) {
             self.answer(state, id, answer, shell);
         }
     }

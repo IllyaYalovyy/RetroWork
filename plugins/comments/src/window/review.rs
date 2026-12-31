@@ -47,6 +47,7 @@ const MAX_CHANGES: usize = 256 * 1024;
 
 /// What the model is to do with changes, before the topics and after them.
 pub(crate) const CHANGES: Task = Task {
+    purpose: "Review of the changes",
     begin: "\
 You review changes for the programmer who made them, before others get them. They read your \
 remarks beside the code, and decide and edit themselves.",
@@ -58,6 +59,7 @@ is now, as few as possible. They may be in a file that was not changed.",
 
 /// What the model is to do with code.
 pub(crate) const CODE: Task = Task {
+    purpose: "Review of code",
     begin: "\
 You review code for the programmer who wrote it. They read your remarks beside the code, and \
 decide and edit themselves.",
@@ -68,6 +70,8 @@ A remark is about the files that you were given, and its lines are as few as pos
 
 /// A kind of review.
 pub(crate) struct Task {
+    /// What it is for, as the user is told.
+    purpose: &'static str,
     begin: &'static str,
     end: &'static str,
     of_changes: bool,
@@ -119,6 +123,7 @@ pub(crate) fn open_at(root: &Path, shell: &Shell) -> Option<Rc<ReviewModel>> {
 /// what to look for.
 pub(crate) fn instructions(folder: PathBuf, task: &Task, aim: &Aim) -> retrowork_assistant::Topic {
     let Task {
+        purpose,
         begin,
         end,
         of_changes,
@@ -133,6 +138,7 @@ pub(crate) fn instructions(folder: PathBuf, task: &Task, aim: &Aim) -> retrowork
     let text = |description: &str| json!({ "type": "string", "description": description });
     let line = |description: &str| json!({ "type": "integer", "description": description });
     retrowork_assistant::Topic {
+        purpose: (*purpose).into(),
         model: MODEL,
         instructions,
         schema: json!({

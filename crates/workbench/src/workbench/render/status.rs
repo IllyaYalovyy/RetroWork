@@ -270,10 +270,18 @@ impl Workbench {
         };
         let severity = severity
             .and_then(|severity| severity_mark(severity, format!("{id}.severity"), &self.frame));
-        let progress = progress.map(|progress| self.render_progress(&id, progress));
+        // An icon that stands alone turns by itself while the work goes on.
+        let turning = match parts.as_slice() {
+            [part] if progress == Some(StatusProgress::Unknown) && part.text.is_empty() => {
+                part.icon.and_then(icon_named)
+            }
+            _ => None,
+        };
+        let parts = if turning.is_some() { Vec::new() } else { parts };
+        let progress = progress.map(|progress| self.render_progress(&id, progress, turning));
         let role = match action {
             Some(StatusAction::Menu(_)) => Role::Menu,
-            Some(StatusAction::Command(_)) => Role::Button,
+            Some(StatusAction::Command(_) | StatusAction::CommandOrMenu(..)) => Role::Button,
             None => Role::Text,
         };
         let probe = Probe::new(id.clone(), role, text);
@@ -290,12 +298,24 @@ impl Workbench {
             .child(probe.element(&self.frame))
     }
 
-    /// How far the work that label `id` names has come.
-    fn render_progress(&self, id: &str, progress: StatusProgress) -> Div {
+    /// How far the work that label `id` names has come. While that is not known, the
+    /// icon `turning` turns, or else a wheel.
+    fn render_progress(
+        &self,
+        id: &str,
+        progress: StatusProgress,
+        turning: Option<IconName>,
+    ) -> Div {
         let shown = match progress {
-            StatusProgress::Unknown => div().child(Spinner::new().with_size(Size::XSmall)).child(
-                Probe::new(format!("{id}.spinner"), Role::Text, "Working").element(&self.frame),
-            ),
+            StatusProgress::Unknown => {
+                let spinner = match turning {
+                    Some(icon) => Spinner::new().icon(icon).with_size(px(14.)),
+                    None => Spinner::new().with_size(Size::XSmall),
+                };
+                div().child(spinner).child(
+                    Probe::new(format!("{id}.spinner"), Role::Text, "Working").element(&self.frame),
+                )
+            }
             StatusProgress::Known(done) => {
                 let percent = (done.clamp(0., 1.) * 100.).round();
                 div()
@@ -316,6 +336,7 @@ impl Workbench {
 }
 
 /// Lets a click on the label `id` run its command or open its menu above it.
+/// If it has both, the right button opens the menu.
 fn status_action(
     piece: Stateful<Div>,
     id: String,
@@ -323,24 +344,31 @@ fn status_action(
     cx: &mut Context<Workbench>,
 ) -> Stateful<Div> {
     let piece = (piece.cursor_pointer()).hover(|style| style.bg(hover()));
-    match action {
-        StatusAction::Menu(menu) => piece.on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                // The workbench would take the keyboard from the menu.
-                window.prevent_default();
-                cx.stop_propagation();
-                this.activated(&format!("status.menu.{menu}"));
-                this.toggle_label_menu(&menu, &id, window, cx);
-            }),
-        ),
-        StatusAction::Command(command) => {
+    let (command, menu) = match action {
+        StatusAction::Menu(menu) => (None, Some((MouseButton::Left, menu))),
+        StatusAction::Command(command) => (Some(command), None),
+        StatusAction::CommandOrMenu(command, menu) => {
+            (Some(command), Some((MouseButton::Right, menu)))
+        }
+    };
+    let label = id.clone();
+    piece
+        .when_some(command, |piece, command| {
             piece.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.activated(&id);
                 this.execute(&command, None, window, cx);
             }))
-        }
-    }
+        })
+        .when_some(menu, |piece, (button, menu)| {
+            let open = cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                // The workbench would take the keyboard from the menu.
+                window.prevent_default();
+                cx.stop_propagation();
+                this.activated(&format!("status.menu.{menu}"));
+                this.toggle_label_menu(&menu, &label, window, cx);
+            });
+            piece.on_mouse_down(button, open)
+        })
 }
 
 /// An icon in its colour, with its text after it.

@@ -115,6 +115,13 @@ impl TextLog {
         }
     }
 
+    /// Drops the oldest `count` lines.
+    pub fn drop_oldest(&mut self, count: usize) {
+        let count = count.min(self.lines.len());
+        Rc::make_mut(&mut self.lines).drain(..count);
+        self.dropped += count;
+    }
+
     /// Starts again without lines.
     pub fn clear(&mut self) {
         *self = Self::with_limit(self.limit);
@@ -211,6 +218,10 @@ mod tests {
         assert_eq!((log.len(), log.dropped()), (TextLog::MAX_LINES, 2));
         assert_eq!((log[0].text.as_str(), log.id()), ("0", id));
         assert_eq!(before.len(), 2, "the clone is unaffected");
+
+        log.drop_oldest(3);
+        assert_eq!((log.len(), log.dropped()), (TextLog::MAX_LINES - 3, 5));
+        assert_eq!((log[0].text.as_str(), log.id()), ("3", id));
 
         log.clear();
         assert!(log.is_empty() && log.dropped() == 0 && log.id() != id);

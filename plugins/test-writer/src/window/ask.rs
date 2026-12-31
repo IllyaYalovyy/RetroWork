@@ -57,6 +57,7 @@ pub(crate) struct Tests {
 /// What the assistant is to do in the project in `folder`.
 pub(crate) fn topic(folder: PathBuf) -> Topic {
     Topic {
+        purpose: "Tests for a function".into(),
         model: MODEL,
         instructions: INSTRUCTIONS.into(),
         schema: json!({

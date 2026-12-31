@@ -868,7 +868,7 @@ workbench and other modules are covered, also those that draw the window. Comman
 completions are called through the same guard. A `ModuleGuard` is the guard of one module.
 It is part of each `Contributed` value of a `Registry`, and renderers use it in the functions
 that they hand to GPUI. The guard also knows which module runs now, which `Caller` keeps for
-a reply. So a panic counts for the module that wrote the code. The first panic marks it as
+a reply. The reply also gets the services of that module and not of the one that calls it. So a panic counts for the module that wrote the code. The first panic marks it as
 `ModuleState::Failed` in the `ModuleDirectory` and queues the message for the user,
 because the platform can be in the middle of a frame. After that the guard answers for the
 module: `ViewContent::Failed`, an error or nothing. Only answers that the module waits for
@@ -1938,6 +1938,18 @@ it. Dropping the listener withdraws the question. The answer arrives on the thre
 of the window, with the services of the module that asked. The settings of the module
 apply to the user only, so a project cannot choose who gets the code.
 
+**Records.** `window/records.rs` has the last 200 requests of the session for the source
+Assistant of the Output pane and for the icon in the status bar. `Listener` tells it when
+a question is sent and what came of it, so no module can ask without that. A module only
+names the `purpose` in its topic. Dropping a listener counts as stopped, and
+`Listener::give_up` as a failure, for a module that waits no longer. Requests are listed in
+the order in which they began. Those before the first one that still runs do not change any
+more and are in a `TextLog`; the others are the `unfinished` lines of the view. The command
+`assistant.show-requests` goes to the last failure that the user has not seen. The mark of
+a failure goes away when the view hears `ViewEvent::LineSeen` for its error. The command
+`assistant.stop` ends all talks. Whoever asked hears `Heard::Stopped` and does what its own
+button for that does.
+
 The talk with a model is the work `AskModel`. It is always on the computer of the user,
 because the user has a login there and need not trust another one with it. Its `Line`
 runs the programs that reach the model, one at a time, and ends them when the question
@@ -2600,7 +2612,7 @@ servers: it asks the `References` that a module has registered with
 `ProjectWorkspace::register_references`. `module_files.rs` of the Rust plugin says
 which files and folders belong to a module.
 
-The Assistance view is a tree with the heading, then its choices; its
+The Refactoring view is a tree with the heading, then its choices; its
 input field holds the rule of Replace Structurally. Activating a choice or
 submitting the field prepares the edit. The adapter reads text edits and ordered
 create, rename and delete operations with `lsp-types`. A folder that is renamed

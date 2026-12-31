@@ -60,6 +60,8 @@ impl Model {
 /// What a kind of question has in common.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Topic {
+    /// What the answer is for, in a few words for the user, such as `Answer to a comment`.
+    pub purpose: String,
     /// Who is asked.
     pub model: Model,
     /// What the model is to do.
@@ -92,9 +94,24 @@ pub enum Heard {
     Searches(String),
     /// Its answer, or why there is none. It is the last that is heard.
     Answer(Result<Answer, String>),
+    /// The user stopped all that models do. It is the last that is heard. Whoever asked
+    /// does what its own button for that does.
+    Stopped,
 }
 
+/// Why there is no answer to a question that the user stopped.
+pub const STOPPED: &str = "You stopped this";
+
 impl Heard {
+    /// The answer, or why there is none, if nothing more will be heard.
+    pub fn end(self) -> Option<Result<Answer, String>> {
+        match self {
+            Self::Reads(_) | Self::Searches(_) => None,
+            Self::Answer(answer) => Some(answer),
+            Self::Stopped => Some(Err(STOPPED.into())),
+        }
+    }
+
     /// What a model does, by what it tells a tool.
     fn from_tool(arguments: &Value) -> Option<Self> {
         let text = |name: &str| {

@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use retrowork_assistant::Assistant;
+use retrowork_assistant::{Assistant, STOPPED};
 use retrowork_comments::Comments;
 use retrowork_platform::{
     CommandContext, CommandError, FocusTarget, MarkdownModel, SessionState, Shell, TableColumn,
@@ -175,6 +175,12 @@ fn read(shown: &remarks::Shown) -> Option<String> {
             "{by} gave no answer about {}.\n\n{}\n\n{}",
             code(name),
             markdown_text(problem),
+            link("Go on", GO_ON)
+        ),
+        Outcome::Unchecked(name, _) => format!(
+            "{by} did not finish checking a remark on {} that it called critical, so that \
+             remark may be wrong.\n\n{STOPPED}\n\n{}",
+            code(name),
             link("Go on", GO_ON)
         ),
     })

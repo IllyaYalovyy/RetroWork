@@ -16,7 +16,7 @@ use ra_ap_syntax::{
     AstNode, Edition, SourceFile,
     ast::{self, HasAttrs},
 };
-use retrowork_assistant::{Answer, Assistant, Heard, Listener, Model, Topic};
+use retrowork_assistant::{Answer, Assistant, Listener, Model, Topic};
 use retrowork_editor::open_source;
 use retrowork_host::work;
 use retrowork_platform::{
@@ -93,7 +93,7 @@ struct Asked {
     choice: Vec<Known>,
     since: Instant,
     /// Withdraws the question when it is dropped.
-    _listener: Listener,
+    listener: Listener,
 }
 
 /// What a model said about a new function.
@@ -254,6 +254,7 @@ fn topic() -> Topic {
         })
     };
     Topic {
+        purpose: "Search for a function that does the same".into(),
         model: MODEL,
         instructions: INSTRUCTIONS.into(),
         schema: json!({
@@ -533,7 +534,8 @@ impl Reuse {
             if !left.is_zero() {
                 return self.alarm.set(left);
             }
-            if let Some(Asked { new, .. }) = state.asked.take() {
+            if let Some(Asked { new, listener, .. }) = state.asked.take() {
+                listener.give_up(LATE);
                 state.remember(new, Err(LATE.into()));
             }
         }
@@ -566,7 +568,7 @@ impl Reuse {
                     new,
                     choice,
                     since: Instant::now(),
-                    _listener: listener,
+                    listener,
                 });
                 self.alarm.set(LIMIT);
             }
@@ -581,7 +583,7 @@ impl Reuse {
     fn put(&self, number: usize, question: &str) -> Result<Listener, String> {
         let mut listener = self.assistant.listen(&topic(), &self.host)?;
         listener.ask(question, move |heard, cx| {
-            if let Heard::Answer(answer) = heard
+            if let Some(answer) = heard.end()
                 && let Some(reuse) = cx.services.get::<Reuse>()
             {
                 reuse.answered(number, answer);

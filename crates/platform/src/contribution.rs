@@ -663,6 +663,8 @@ pub enum StatusAction {
     Menu(MenuId),
     /// Runs the command with this id.
     Command(CommandId),
+    /// Runs the command. A click with the right button opens the menu.
+    CommandOrMenu(CommandId, MenuId),
 }
 
 type StatusText = dyn Fn(&Shell) -> Option<StatusLabel>;

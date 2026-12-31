@@ -134,7 +134,12 @@ pub struct ServiceAccess<'a> {
     services: &'a Services,
     owner: Option<&'a ModuleId>,
 }
-impl ServiceAccess<'_> {
+impl<'a> ServiceAccess<'a> {
+    /// The same services as the module `owner` may use them.
+    pub(crate) fn of(&self, owner: &'a ModuleId) -> Self {
+        self.services.access(Some(owner))
+    }
+
     pub(crate) fn owner(&self) -> Option<&ModuleId> {
         self.owner
     }

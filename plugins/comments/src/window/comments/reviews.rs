@@ -435,6 +435,9 @@ impl Comments {
             return;
         };
         state.revision += 1;
+        if heard == Heard::Stopped {
+            return;
+        }
         let Some(answer) = review.question.hear(heard, &sent.home.root) else {
             state.review = Some(Review::Changes(review));
             return;
@@ -991,6 +994,10 @@ impl Comments {
             return;
         };
         state.revision += 1;
+        if heard == Heard::Stopped {
+            // The other parts end with the review.
+            return;
+        }
         let root = &review.chosen.home.root;
         let answer = (part.question.as_mut()).and_then(|question| question.hear(heard, root));
         match answer {

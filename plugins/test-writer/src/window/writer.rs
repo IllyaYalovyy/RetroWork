@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use retrowork_assistant::{Answer, Assistant, Heard, Listener};
+use retrowork_assistant::{Answer, Assistant, Heard, Listener, STOPPED};
 use retrowork_editor::open_source_file;
 use retrowork_platform::{
     DocumentId, DocumentObserver, Inbox, ModuleResource, Shell, ViewId,
@@ -217,6 +217,10 @@ impl Writer {
                 format!("reads {}", below(&work.root, Path::new(&file)).display())
             }
             Heard::Searches(text) => format!("looks for “{text}”"),
+            Heard::Stopped => {
+                work.step = Step::Failed(STOPPED.into());
+                return;
+            }
             Heard::Answer(answer) => {
                 let tried = answer.and_then(|answer| self.try_out(work, answer, shell));
                 work.step = tried.unwrap_or_else(Step::Failed);
@@ -290,7 +294,7 @@ impl Writer {
     /// Ends the work on the tests that are not there yet.
     pub(crate) fn stop(&self) {
         if let Some(work) = &mut self.state.borrow_mut().work {
-            work.step = Step::Failed("You stopped this".into());
+            work.step = Step::Failed(STOPPED.into());
         }
     }
 

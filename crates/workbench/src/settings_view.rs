@@ -16,13 +16,10 @@ use retrowork_platform::{
     core::{MENU_FILE, MENU_START},
     document_file::EnsureFile,
     host::Host,
+    settings::{DOCUMENT_SETTINGS, SETTINGS_RESOURCE, SHOW_SECTION},
 };
 use toml::Value;
 
-/// Document kind of the Settings document.
-pub const DOCUMENT_SETTINGS: &str = "workbench.settings";
-/// The only resource of the Settings document.
-pub const SETTINGS_RESOURCE: &str = "all";
 /// Opens the Settings document (File > Settings…, Ctrl+, or Ctrl+Alt+P).
 pub const COMMAND_SHOW_SETTINGS: &str = "workbench.show-settings";
 /// The Editor module's document kind for a file; settings files open as one.
@@ -289,7 +286,12 @@ impl ViewProvider for SettingsPage {
                 self.section.replace((row != ALL).then_some(row));
                 Ok(())
             }
-            ViewEvent::InputAction { action, .. } => match action.as_str() {
+            ViewEvent::InputAction { action, text } => match action.as_str() {
+                SHOW_SECTION => {
+                    self.query.take();
+                    self.section.replace(Some(text));
+                    Ok(())
+                }
                 OPEN_USER => self.open_file(SettingSource::User, &cx.services.own_host()),
                 OPEN_PROJECT => self.open_file(SettingSource::Project, &cx.services.host()),
                 _ => {
